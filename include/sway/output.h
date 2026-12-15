@@ -1,5 +1,6 @@
 #ifndef _SWAY_OUTPUT_H
 #define _SWAY_OUTPUT_H
+#include "sway/desktop/animation.h"
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -27,6 +28,7 @@ enum sway_layer_shell_type {
 struct sway_output_state {
 	list_t *workspaces;
 	struct sway_workspace *active_workspace;
+	bool workspace_switch_animated;
 };
 
 struct sway_output {
@@ -71,6 +73,8 @@ struct sway_output {
 	list_t *virtual_outputs; // struct sway_virtual_output
 	bool maximize_virtual_output;
 
+	bool workspace_switch_animated; // animate a switch in the next transaction
+
 	struct sway_output_state current;
 
 	struct wl_listener layout_destroy;
@@ -88,7 +92,7 @@ struct sway_output {
 	struct wl_event_source *repaint_timer;
 
 	struct sway_scroller_output_options scroller_options;
-	uint32_t animation_id;  // id of animation for this output, 0 if none
+	struct sway_animation_clock animation_clock;
 
 	bool allow_tearing;
 	bool hdr;

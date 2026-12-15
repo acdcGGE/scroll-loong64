@@ -12,6 +12,7 @@
 #include "sway/input/input-manager.h"
 #include "sway/input/seat.h"
 
+struct sway_animation_spec;
 struct sway_container;
 struct sway_xdg_decoration;
 
@@ -75,6 +76,7 @@ struct sway_view {
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_tree *content_tree;
 	struct wlr_scene_tree *saved_surface_tree;
+	struct wlr_scene_tree *crossfade_tree; // old content of the view 
 	struct wlr_scene_buffer *output_handler;
 
 	struct wl_listener outputs_update;
@@ -83,6 +85,10 @@ struct sway_view {
 	struct wlr_ext_image_capture_source_v1 *image_capture_source;
 
 	struct sway_container *container; // NULL if unmapped and transactions finished
+	// Number of containers that point to the view. Its current container, and
+	// the ones it had before mapping again that are not destroyed yet.
+	// The view is not freed while there is one.
+	int ncontainers;
 	struct wlr_surface *surface; // NULL for unmapped views
 	struct sway_xdg_decoration *xdg_decoration;
 
@@ -178,6 +184,7 @@ struct sway_xwayland_view {
 	struct wl_listener request_configure;
 	struct wl_listener request_fullscreen;
 	struct wl_listener request_activate;
+	struct wl_listener request_close;
 	struct wl_listener set_title;
 	struct wl_listener set_class;
 	struct wl_listener set_role;
@@ -264,6 +271,16 @@ const char *view_get_shell(struct sway_view *view);
 void view_get_constraints(struct sway_view *view, double *min_width,
 		double *max_width, double *min_height, double *max_height);
 
+/**
+ * Returns the geometry (box) used to configure a view.
+ * The box sizes in surface units and, for Xwayland views, the position in the
+ * coordinates of the X server.
+ * `lx`, `ly` are the position of the content in layout units, `width` and
+ * `height` its size in surface units.
+ */
+void view_get_configure_box(struct sway_view *view, double lx, double ly,
+	double width, double height, struct wlr_box *box);
+
 uint32_t view_configure(struct sway_view *view, double lx, double ly, double width,
 	double height);
 
@@ -343,6 +360,13 @@ struct sway_view *view_from_wlr_xdg_surface(
 #if WLR_HAS_XWAYLAND
 struct sway_view *view_from_wlr_xwayland_surface(
 	struct wlr_xwayland_surface *xsurface);
+
+/**
+ * The position in the X11 screen of a view with its content at lx, ly in
+ * layout coordinates. It is the one used when configuring the view.
+ */
+void view_get_xwayland_position(struct sway_view *view, double lx, double ly,
+	int *x, int *y);
 #endif
 struct sway_view *view_from_wlr_surface(struct wlr_surface *surface);
 
@@ -389,6 +413,15 @@ void view_set_content_scale(struct sway_view *view, float scale);
 
 float view_get_content_scale(struct sway_view *view);
 
+/**
+ * Surface units per layout unit of the content of the view
+ */
+double view_get_surface_units(struct sway_view *view);
+
+double view_layout_to_surface(struct sway_view *view, double length);
+
+double view_surface_to_layout(struct sway_view *view, double length);
+
 void view_reset_content_scale(struct sway_view *view);
 
 void view_increment_content_scale(struct sway_view *view, double increment);
@@ -410,5 +443,12 @@ void view_get_animation_scales(struct sway_view *view, double *wscale, double *h
 double view_get_total_scale(struct sway_view *view);
 
 bool view_can_minimize_to_scratchpad(struct sway_view *view);
+
+/*
+ * Crossfade functions
+ */
+void view_begin_crossfade(struct sway_view *view, struct sway_animation_spec *spec);
+
+void view_end_crossfade(struct sway_view *view);
 
 #endif

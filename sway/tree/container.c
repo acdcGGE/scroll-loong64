@@ -10,7 +10,7 @@
 #include <wlr/types/wlr_subcompositor.h>
 #include "sway/config.h"
 #include "sway/desktop/transaction.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/input/input-manager.h"
 #include "sway/input/seat.h"
 #include "sway/ipc-server.h"
@@ -42,23 +42,21 @@ static struct wlr_scene_decoration *alloc_decoration_node(struct wlr_scene_tree 
 		sway_log(SWAY_ERROR, "Failed to allocate a wlr_scene_decoration");
 		*failed = true;
 	}
-	if (!failed && !scene_descriptor_assign(&decoration->node,
-			SWAY_SCENE_DESC_NON_INTERACTIVE, (void *)1)) {
-		*failed = true;
-	}
 	return decoration;
 }
 
 static void container_init_animation_variables(struct sway_container *con) {
-	animated_variable_init(&con->animation.x, con->current.x,
+	animated_variable_init(&con->animation.x, server.animation_manager, con->current.x,
 		ANIMATED_VARIABLE_POSITION);
-	animated_variable_init(&con->animation.y, con->current.y,
+	animated_variable_init(&con->animation.y, server.animation_manager, con->current.y,
 		ANIMATED_VARIABLE_POSITION);
-	animated_variable_init(&con->animation.w, con->current.width,
+	animated_variable_init(&con->animation.w, server.animation_manager, con->current.width,
 		ANIMATED_VARIABLE_SIZE);
-	animated_variable_init(&con->animation.h, con->current.height,
+	animated_variable_init(&con->animation.h, server.animation_manager, con->current.height,
 		ANIMATED_VARIABLE_SIZE);
-	animated_variable_init(&con->animation.a, con->current.alpha,
+	animated_variable_init(&con->animation.a, server.animation_manager, con->current.alpha,
+		ANIMATED_VARIABLE_FADE);
+	animated_variable_init(&con->animation.crossfade, server.animation_manager, 0.0,
 		ANIMATED_VARIABLE_FADE);
 }
 
@@ -68,6 +66,7 @@ static void container_release_animation_variables(struct sway_container *con) {
 	animated_variable_release(&con->animation.w);
 	animated_variable_release(&con->animation.h);
 	animated_variable_release(&con->animation.a);
+	animated_variable_release(&con->animation.crossfade);
 }
 
 struct sway_container *container_create(struct sway_view *view) {
@@ -133,6 +132,9 @@ struct sway_container *container_create(struct sway_view *view) {
 
 	c->pending.layout = L_NONE;
 	c->view = view;
+	if (view) {
+		++view->ncontainers;
+	}
 	c->current.alpha = c->pending.alpha = 1.0f;
 	container_init_animation_variables(c);
 	c->marks = create_list();
@@ -179,8 +181,7 @@ static struct border_colors *container_get_current_colors(
 	bool pinned = false;
 	if (workspace) {
 		if (layout_pin_enabled(workspace)) {
-			struct sway_container *parent = con->pending.parent ? con->pending.parent : con;
-			pinned = layout_pin_get_container(workspace) == parent;
+			pinned = layout_pin_get_container(workspace) == container_toplevel_ancestor(con);
 		}
 	}
 
@@ -289,6 +290,10 @@ void container_update(struct sway_container *con) {
 		struct sway_workspace *workspace = con->current.workspace;
 		if (workspace && con->current.focused) {
 			enum sway_container_layout mode = layout_modifiers_get_mode(workspace);
+			struct sway_container *parent = con->pending.parent;
+			if (layout_container_is_split(parent)) {
+				mode = parent->pending.layout;
+			}
 			enum sway_layout_insert insert = layout_modifiers_get_insert(workspace);
 			switch (insert) {
 			case INSERT_BEFORE:
@@ -523,8 +528,8 @@ void container_destroy(struct sway_container *con) {
 				"Tried to free container which wasn't marked as destroying")) {
 		return;
 	}
-	if (!sway_assert(con->node.ntxnrefs == 0, "Tried to free container "
-				"which is still referenced by transactions")) {
+	if (!sway_assert(con->node.refs == 0, "Tried to free container "
+				"which is still referenced")) {
 		return;
 	}
 	container_release_animation_variables(con);
@@ -538,16 +543,28 @@ void container_destroy(struct sway_container *con) {
 
 	list_free_items_and_destroy(con->marks);
 
-	if (con->view && con->view->container == con) {
-		con->view->container = NULL;
-		if (con->view->destroying) {
-			view_destroy(con->view);
+	struct sway_view *view = con->view;
+	if (view) {
+		if (view->container == con) {
+			view->container = NULL;
+			if (!view->destroying && view->saved_surface_tree) {
+				// The view was unmapped, not destroyed, remove fade buffer
+				view_remove_saved_buffer(view);
+			}
+		}
+		if (--view->ncontainers == 0 && view->destroying) {
+			view_destroy(view);
 		}
 	}
 
 	scene_node_disown_children(con->content_tree);
 	wlr_scene_node_destroy(&con->scene_tree->node);
+	// A closing parent was kept alive for the closing animation of a child
+	struct sway_container *exiting_parent = con->exiting_parent;
 	free(con);
+	if (exiting_parent) {
+		node_unref(&exiting_parent->node);
+	}
 }
 
 static void container_dereference_from_layouts(struct sway_container *con) {
@@ -555,8 +572,8 @@ static void container_dereference_from_layouts(struct sway_container *con) {
 		struct sway_output *output = root->outputs->items[i];
 		for (int j = 0; j < output->workspaces->length; ++j) {
 			struct sway_workspace *workspace = output->workspaces->items[j];
-			if (workspace->layout.fullscreen == con) {
-				workspace->layout.fullscreen = NULL;
+			if (workspace->layout.overview.fullscreen == con) {
+				workspace->layout.overview.fullscreen = NULL;
 			}
 			if (workspace->layout.pin.container == con) {
 				workspace->layout.pin.container = NULL;
@@ -564,14 +581,14 @@ static void container_dereference_from_layouts(struct sway_container *con) {
 			if (workspace->layout.toggle_size.container == con) {
 				workspace->layout.toggle_size.container = NULL;
 			}
+			if (workspace->layout.align_container == con) {
+				layout_workspace_set_align(workspace, ALIGN_NONE);
+			}
 		}
 	}
 }
 
 void container_begin_destroy(struct sway_container *con) {
-	if (con->view) {
-		ipc_event_window(con, "close");
-	}
 	// The workspace must have the fullscreen pointer cleared so that the
 	// seat code can find an appropriate new focus.
 	if (con->pending.fullscreen_mode == FULLSCREEN_WORKSPACE && con->pending.workspace) {
@@ -605,7 +622,7 @@ void container_begin_destroy(struct sway_container *con) {
 }
 
 void container_reap_empty(struct sway_container *con) {
-	if (con->view) {
+	if (con->view || con->node.destroying) {
 		return;
 	}
 	struct sway_workspace *ws = con->pending.workspace;
@@ -891,7 +908,8 @@ void floating_calculate_constraints(int *min_width, int *max_width,
 
 }
 
-void floating_fix_coordinates(struct sway_container *con, struct wlr_box *old, struct wlr_box *new) {
+void floating_fix_coordinates(struct sway_container *con,
+		const struct wlr_fbox *old, const struct wlr_fbox *new) {
 	if (!old->width || !old->height) {
 		// Fall back to centering on the workspace.
 		container_floating_move_to_center(con);
@@ -915,12 +933,41 @@ static void floating_natural_resize(struct sway_container *con) {
 		con->pending.height = fmax(min_height, fmin(con->pending.height, max_height));
 	} else {
 		struct sway_view *view = con->view;
-		con->pending.content_width =
-			fmax(min_width, fmin(view->natural_width, max_width));
-		con->pending.content_height =
-			fmax(min_height, fmin(view->natural_height, max_height));
+		con->pending.content_width = fmax(
+			ceil(view_layout_to_surface(view, min_width)),
+			fmin(view->natural_width, floor(view_layout_to_surface(view, max_width))));
+		con->pending.content_height = fmax(
+			ceil(view_layout_to_surface(view, min_height)),
+			fmin(view->natural_height, floor(view_layout_to_surface(view, max_height))));
 		container_set_geometry_from_content(con);
 	}
+}
+
+static void floating_workspace_box(struct sway_container *con, struct wlr_fbox *box) {
+	struct sway_workspace *ws = con->pending.workspace;
+	*box = (struct wlr_fbox){ ws->x, ws->y, ws->width, ws->height };
+	layout_floating_box_from_global(con, box);
+}
+
+static void floating_centered_position(struct sway_container *con,
+		const struct wlr_box *output_box, double *x, double *y) {
+	const double width = con->view ?
+		view_surface_to_layout(con->view, con->pending.content_width) : con->pending.width;
+	const double height = con->view ?
+		view_surface_to_layout(con->view, con->pending.content_height) : con->pending.height;
+	struct wlr_fbox box;
+	floating_workspace_box(con, &box);
+	if (width > box.width || height > box.height) {
+		box = (struct wlr_fbox) {
+			output_box->x,
+			output_box->y,
+			output_box->width,
+			output_box->height
+		};
+		layout_floating_box_from_global(con, &box);
+	}
+	*x = box.x + (box.width - width) / 2;
+	*y = box.y + (box.height - height) / 2;
 }
 
 void container_floating_resize_and_center(struct sway_container *con) {
@@ -943,23 +990,14 @@ void container_floating_resize_and_center(struct sway_container *con) {
 	}
 
 	floating_natural_resize(con);
+	double x, y;
+	floating_centered_position(con, &ob, &x, &y);
 	if (!con->view) {
-		if (con->pending.width > ws->width || con->pending.height > ws->height) {
-			con->pending.x = ob.x + (ob.width - con->pending.width) / 2;
-			con->pending.y = ob.y + (ob.height - con->pending.height) / 2;
-		} else {
-			con->pending.x = ws->x + (ws->width - con->pending.width) / 2;
-			con->pending.y = ws->y + (ws->height - con->pending.height) / 2;
-		}
+		con->pending.x = x;
+		con->pending.y = y;
 	} else {
-		if (con->pending.content_width > ws->width
-				|| con->pending.content_height > ws->height) {
-			con->pending.content_x = ob.x + (ob.width - con->pending.content_width) / 2;
-			con->pending.content_y = ob.y + (ob.height - con->pending.content_height) / 2;
-		} else {
-			con->pending.content_x = ws->x + (ws->width - con->pending.content_width) / 2;
-			con->pending.content_y = ws->y + (ws->height - con->pending.content_height) / 2;
-		}
+		con->pending.content_x = x;
+		con->pending.content_y = y;
 
 		// If the view's border is B_NONE then these properties are ignored.
 		con->pending.border_top = con->pending.border_bottom = true;
@@ -967,6 +1005,26 @@ void container_floating_resize_and_center(struct sway_container *con) {
 
 		container_set_geometry_from_content(con);
 	}
+}
+
+void container_floating_resize_in_place(struct sway_container *con) {
+	struct sway_workspace *ws = con->pending.workspace;
+	struct wlr_box ob = {0};
+	if (ws) {
+		wlr_output_layout_get_box(root->output_layout, ws->output->wlr_output, &ob);
+	}
+	if (!wlr_box_empty(&ob)) {
+		double x, y;
+		floating_centered_position(con, &ob, &x, &y);
+		const double dx = x - (con->view ? con->pending.content_x : con->pending.x);
+		const double dy = y - (con->view ? con->pending.content_y : con->pending.y);
+		if (fabs(dx) >= 1.0 || fabs(dy) >= 1.0) {
+			// It was moved from the center, don't center again
+			floating_natural_resize(con);
+			return;
+		}
+	}
+	container_floating_resize_and_center(con);
 }
 
 void container_floating_set_default_size(struct sway_container *con) {
@@ -986,8 +1044,8 @@ void container_floating_set_default_size(struct sway_container *con) {
 		con->pending.width = width;
 		con->pending.height = height;
 	} else {
-		con->pending.content_width = width;
-		con->pending.content_height = height;
+		con->pending.content_width = view_layout_to_surface(con->view, width);
+		con->pending.content_height = view_layout_to_surface(con->view, height);
 		container_set_geometry_from_content(con);
 	}
 }
@@ -1031,7 +1089,7 @@ void container_set_floating(struct sway_container *container, bool enable) {
 
 	if (enable) {
 		struct sway_container *old_parent = container->pending.parent;
-		if (layout_selection_enabled(old_parent)) {
+		if (old_parent && layout_selection_enabled(old_parent)) {
 			layout_selection_set(container, true);
 		}
 		container_detach(container);
@@ -1058,12 +1116,15 @@ void container_set_floating(struct sway_container *container, bool enable) {
 		container->toggle_size.height = container->pending.height;
 
 		if (layout_overview_workspaces_enabled()) {
-			container->scene_tree->node.info.workspace = workspace;
+			wlr_scene_node_info_set_workspace(&container->scene_tree->node, workspace);
 		}
 
 		if (old_parent) {
 			if (set_focus) {
-				seat_set_raw_focus(seat, &old_parent->node);
+				struct sway_node *sibling =	seat_get_focus_inactive(seat, &old_parent->node);
+				if (sibling) {
+					seat_set_raw_focus(seat, sibling);
+				}
 				seat_set_raw_focus(seat, &container->node);
 			}
 			container_reap_empty(old_parent);
@@ -1076,7 +1137,7 @@ void container_set_floating(struct sway_container *container, bool enable) {
 			container->view->natural_height = container->pending.content_height;
 		}
 		if (layout_overview_workspaces_enabled()) {
-			container->scene_tree->node.info.workspace = NULL;
+			wlr_scene_node_info_set_workspace(&container->scene_tree->node, NULL);
 		}
 		if (container->scratchpad) {
 			root_scratchpad_remove_container(container);
@@ -1102,13 +1163,16 @@ void container_set_floating(struct sway_container *container, bool enable) {
 
 	container_end_mouse_operation(container);
 
+	// Update lock status with change to floating/tiled
+	layout_locked_refresh(container);
+
 	ipc_event_window(container, "floating");
 
 	layout_toggle_size_change_focus(&container->node, container, workspace);
 
 	// Lua callbacks
 	lua_execute_view_float_cbs(container->view);
-	animation_set_type(ANIMATION_WINDOW_MOVE_FLOAT);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE_FLOAT);
 }
 
 void container_set_geometry_from_content(struct sway_container *con) {
@@ -1127,11 +1191,10 @@ void container_set_geometry_from_content(struct sway_container *con) {
 			container_titlebar_height() : 0;
 		top += border_width;
 	}
-	float scale = view_is_content_scaled(con->view) ? view_get_content_scale(con->view) : 1.0f;
 	con->pending.x = con->pending.content_x - border_width;
 	con->pending.y = con->pending.content_y - top;
-	con->pending.width = scale * con->pending.content_width + border_width * 2;
-	con->pending.height = top + scale * con->pending.content_height + border_width;
+	con->pending.width = view_surface_to_layout(con->view, con->pending.content_width) + border_width * 2;
+	con->pending.height = top + border_width + view_surface_to_layout(con->view, con->pending.content_height);
 	node_set_dirty(&con->node);
 }
 
@@ -1153,8 +1216,8 @@ void container_get_box(struct sway_container *container, struct wlr_box *box) {
 	box->height = container->pending.height;
 }
 
-static double min_abs(double a, double b) {
-	return fabs(a) < fabs(b) ? a : b;
+static double closest(double a, double b, double target) {
+	return fabs(a - target) < fabs(b - target) ? a : b;
 }
 
 static double snap_gaps(struct sway_container *container) {
@@ -1172,24 +1235,24 @@ static bool snap(double fx, double fy, double fw, double fh,
 		bool snap = false;
 		double amount = DBL_MAX;
 		double diff = cx - fx;
-		if (fabs(diff + *d) <= snap_gap) {
+		if (fabs(diff - *d) <= snap_gap) {
 			snap = true;
-			amount = min_abs(diff, amount);
+			amount = closest(diff, amount, *d);
 		}
 		diff += cw;
-		if (fabs(diff + *d) <= snap_gap) {
+		if (fabs(diff + gaps - *d) <= snap_gap) {
 			snap = true;
-			amount = min_abs(diff + gaps, amount);
+			amount = closest(diff + gaps, amount, *d);
 		}
 		diff = cx - (fx + fw);
-		if (fabs(diff + *d) <= snap_gap) {
+		if (fabs(diff - gaps - *d) <= snap_gap) {
 			snap = true;
-			amount = min_abs(diff - gaps, amount);
+			amount = closest(diff - gaps, amount, *d);
 		}
 		diff += cw;
-		if (fabs(diff + *d) <= snap_gap) {
+		if (fabs(diff - *d) <= snap_gap) {
 			snap = true;
-			amount = min_abs(diff, amount);
+			amount = closest(diff, amount, *d);
 		}
 		if (snap) {
 			*d = amount;
@@ -1210,23 +1273,30 @@ static void container_snap(struct sway_container *floater,
 		}
 		return;
 	}
+
+	// The container may be in a different workspace with its own viewport.
+	// Convert from its global corrdinates to the layout coordinates of floater
+	struct wlr_fbox box;
+	layout_container_global_box(container, false, &box);
+	struct sway_layout_transform to;
+	layout_transform_container_get(floater, false, &to);
+	layout_transform_box_inv(&to, &box);
+
 	double d = x_amount;
-	if (snap(floater->pending.x, floater->pending.y,
+	if (snap(floater->pending.x, floater->pending.y + y_amount,
 			 floater->pending.width, floater->pending.height,
-			 container->pending.x, container->pending.y,
-			 container->pending.width, container->pending.height,
+			 box.x, box.y, box.width, box.height,
 			 &d, config->snap_window_gap, snap_gaps(container))) {
 		*snap_x = true;
-		*dx = min_abs(d, *dx);
+		*dx = closest(d, *dx, x_amount);
 	}
 	d = y_amount;
-	if (snap(floater->pending.y, floater->pending.x,
+	if (snap(floater->pending.y, floater->pending.x + x_amount,
 			 floater->pending.height, floater->pending.width,
-			 container->pending.y, container->pending.x,
-			 container->pending.height, container->pending.width,
+			 box.y, box.x, box.height, box.width,
 			 &d, config->snap_window_gap, snap_gaps(container))) {
 		*snap_y = true;
-		*dy = min_abs(d, *dy);
+		*dy = closest(d, *dy, y_amount);
 	}
 }
 
@@ -1237,27 +1307,28 @@ static void container_floating_snap(struct sway_container *floater,
 	if (config->snap_workspace_gap > 0) {
 		struct sway_workspace *workspace = floater->pending.workspace;
 		if (workspace) {
-			const double wx = config->snap_respect_gaps_outer ?
-				workspace->x : workspace->x - workspace->gaps_outer.left;
-			const double ww = config->snap_respect_gaps_outer ?
-				workspace->width : workspace->width + workspace->gaps_outer.left + workspace->gaps_outer.right;
-			const double wy = config->snap_respect_gaps_outer ?
-				workspace->y : workspace->y - workspace->gaps_outer.top;
-			const double wh = config->snap_respect_gaps_outer ?
-				workspace->height : workspace->height + workspace->gaps_outer.top + workspace->gaps_outer.bottom;
+			struct wlr_fbox box;
+			floating_workspace_box(floater, &box);
+			if (!config->snap_respect_gaps_outer) {
+				box.x -= workspace->gaps_outer.left;
+				box.y -= workspace->gaps_outer.top;
+				box.width += workspace->gaps_outer.left + workspace->gaps_outer.right;
+				box.height += workspace->gaps_outer.top + workspace->gaps_outer.bottom;
+			}
+			const double wx = box.x, wy = box.y, ww = box.width, wh = box.height;
 			double d = *x_amount;
-			if (snap(floater->pending.x, floater->pending.y,
+			if (snap(floater->pending.x, floater->pending.y + *y_amount,
 					 floater->pending.width, floater->pending.height,
 					 wx, wy, ww, wh, &d, config->snap_workspace_gap, 0.0)) {
 				snap_x = true;
-				dx = min_abs(d, dx);
+				dx = closest(d, dx, *x_amount);
 			}
 			d = *y_amount;
-			if (snap(floater->pending.y, floater->pending.x,
+			if (snap(floater->pending.y, floater->pending.x + *x_amount,
 					 floater->pending.height, floater->pending.width,
 					 wy, wx, wh, ww, &d, config->snap_workspace_gap, 0.0)) {
 				snap_y = true;
-				dy = min_abs(d, dy);
+				dy = closest(d, dy, *y_amount);
 			}
 		}
 	}
@@ -1304,7 +1375,7 @@ void container_floating_translate(struct sway_container *con,
 	if (con->pending.children) {
 		for (int i = 0; i < con->pending.children->length; ++i) {
 			struct sway_container *child = con->pending.children->items[i];
-			container_floating_translate(child, x_amount, y_amount, snap);
+			container_floating_translate(child, x_amount, y_amount, false);
 		}
 	}
 
@@ -1319,11 +1390,12 @@ void container_floating_translate(struct sway_container *con,
  * center.
  */
 struct sway_output *container_floating_find_output(struct sway_container *con) {
-	double center_x = con->pending.x + con->pending.width / 2;
-	double center_y = con->pending.y + con->pending.height / 2;
-	if (layout_overview_workspaces_enabled()) {
-		layout_overview_workspaces_global_to_local(con->pending.workspace, &center_x, &center_y);
-	}
+	// Where its center is on screen
+	struct wlr_fbox box;
+	layout_container_global_box(con, false, &box);
+	double center_x = box.x + box.width / 2;
+	double center_y = box.y + box.height / 2;
+	layout_overview_workspaces_global_to_screen(con->pending.workspace, &center_x, &center_y);
 	struct sway_output *closest_output = NULL;
 	double closest_distance = DBL_MAX;
 	for (int i = 0; i < root->outputs->length; ++i) {
@@ -1352,11 +1424,13 @@ struct sway_output *container_floating_find_output(struct sway_container *con) {
  */
 static struct sway_workspace *container_floating_find_workspace(struct sway_output *output,
 		struct sway_container *con) {
-	double center_x = con->pending.x + con->pending.width / 2;
-	double center_y = con->pending.y + con->pending.height / 2;
-	if (layout_overview_workspaces_enabled()) {
-		layout_overview_workspaces_global_to_local(con->pending.workspace, &center_x, &center_y);
-	}
+	// Where its center is on screen The viewport of its workspace may be panned,
+	// and it may be in workspaces overview mode
+	struct wlr_fbox box;
+	layout_container_global_box(con, false, &box);
+	double center_x = box.x + box.width / 2;
+	double center_y = box.y + box.height / 2;
+	layout_overview_workspaces_global_to_screen(con->pending.workspace, &center_x, &center_y);
 	struct sway_workspace *closest_workspace = NULL;
 	double closest_distance = DBL_MAX;
 	double closest_x, closest_y;
@@ -1405,13 +1479,58 @@ static struct sway_workspace *container_floating_find_workspace(struct sway_outp
 	return closest_workspace;
 }
 
-void container_floating_move_to(struct sway_container *con,
-		double lx, double ly, bool snap) {
+// A point of the container in the layout coordinates of workspace `from`, to
+// the ones of workspace `to`, keeping its position on screen
+static void floating_rebase_point(struct sway_container *con,
+		struct sway_workspace *from, struct sway_workspace *to,
+		double *x, double *y) {
+	layout_container_layout_to_screen(con, from, false, x, y);
+	layout_container_screen_to_layout(con, to, false, x, y);
+}
+
+// Move the floating container from the layout coordinates of one workspace
+// to the other's, keeping its position on screen
+static void container_floating_rebase(struct sway_container *con,
+		struct sway_workspace *from, struct sway_workspace *to) {
+	if (!from || !to || !from->output || !to->output) {
+		return;
+	}
+	// Keep the center, which decides the output of the container
+	const double hw = 0.5 * con->pending.width, hh = 0.5 * con->pending.height;
+	double x = con->pending.x + hw, y = con->pending.y + hh;
+	floating_rebase_point(con, from, to, &x, &y);
+	container_floating_translate(con, x - hw - con->pending.x,
+		y - hh - con->pending.y, false);
+	// Also the current position, so the animation starts from the right place
+	const double chw = 0.5 * con->current.width, chh = 0.5 * con->current.height;
+	x = con->current.x + chw;
+	y = con->current.y + chh;
+	floating_rebase_point(con, from, to, &x, &y);
+	con->current.x = x - chw;
+	con->current.y = y - chh;
+}
+
+void container_floating_keep_place(struct sway_container *con,
+		double pan_x, double pan_y) {
+	double x, y;
+	layout_container_pan_get(con, con->pending.workspace, &x, &y);
+	const double dx = pan_x - x, dy = pan_y - y;
+	if (con->pending.fullscreen_mode != FULLSCREEN_NONE) {
+		con->saved_x += dx;
+		con->saved_y += dy;
+	} else {
+		container_floating_translate(con, dx, dy, false);
+		// Update the current position, so the animation starts from the right place
+		con->current.x += dx;
+		con->current.y += dy;
+	}
+}
+
+void container_floating_update_workspace(struct sway_container *con) {
 	if (!sway_assert(container_is_floating(con),
 			"Expected a floating container")) {
 		return;
 	}
-	container_floating_translate(con, lx - con->pending.x, ly - con->pending.y, snap);
 	if (container_is_scratchpad_hidden(con)) {
 		return;
 	}
@@ -1431,18 +1550,8 @@ void container_floating_move_to(struct sway_container *con,
 		new_workspace =	output_get_active_workspace(new_output);
 	}
 	if (new_workspace && old_workspace != new_workspace) {
-		if (layout_overview_workspaces_enabled()) {
-			//  Modify container position relative to new closest workspace
-			double x = con->pending.x;
-			double y = con->pending.y;
-			layout_overview_workspaces_global_to_local(old_workspace, &x, &y);
-			layout_overview_workspaces_local_to_global(new_workspace, &x, &y);
-			container_floating_translate(con, x - con->pending.x, y - con->pending.y, snap);
-			// Modify container->current to be relative to the new workspace, so the
-			// animation starts from the right place
-			layout_overview_workspaces_global_to_local(old_workspace, &con->current.x, &con->current.y);
-			layout_overview_workspaces_local_to_global(new_workspace, &con->current.x, &con->current.y);
-		}
+		// The workspace transforms are different, update the positions
+		container_floating_rebase(con, old_workspace, new_workspace);
 		container_detach(con);
 		workspace_add_floating(new_workspace, con);
 		arrange_workspace(old_workspace);
@@ -1454,48 +1563,54 @@ void container_floating_move_to(struct sway_container *con,
 			output_get_box(new_workspace->output, &output_box);
 			con->transform = output_box;
 		}
-		if (layout_overview_workspaces_enabled() ||
-				output_has_multiple_visible_virtual_outputs(new_output)) {
-			// Add the new workspace to the focus stack because for
-			// splits and overview workspaces it is not done automatically,
-			// as there is no change of output
-			struct sway_seat *seat = input_manager_current_seat();
+		// Add the new workspace to the focus stack because for
+		// splits and overview workspaces it is not done automatically,
+		// as there is no change of output.
+		struct sway_seat *seat = input_manager_current_seat();
+		struct sway_container *focus = seat_get_focused_container(seat);
+		if (focus && (focus == con || container_has_ancestor(focus, con))) {
 			seat_set_focus_workspace(seat, new_workspace);
-			seat_set_focus_container(seat, con);
+			seat_set_focus_container(seat, focus);
 		}
 		workspace_detect_urgent(old_workspace);
 		workspace_detect_urgent(new_workspace);
-	} else if (!root->jumping) {
-		// Always keep some part of the floating window inside the workspace
-		struct sway_output *output = new_workspace->output;
-		const double MARGIN = fmin(output->width * 0.025, output->height * 0.025);
-		const double dxmax = con->pending.x - (output->lx + output->width - MARGIN);
-		const double dymax = con->pending.y - (output->ly + output->height - MARGIN);
-		const double dxmin = con->pending.x + con->pending.width - (output->lx + MARGIN);
-		const double dymin = con->pending.y + con->pending.height - (output->ly + MARGIN);
-		if (dxmax > 0.0) {
-			con->pending.x -= dxmax;
-		}
-		if (dymax > 0.0) {
-			con->pending.y -= dymax;
-		}
-		if (dxmin < 0.0) {
-			con->pending.x -= dxmin;
-		}
-		if (dymin < 0.0) {
-			con->pending.y -= dymin;
-		}
+		ipc_event_window(con, "move");
 	}
 }
+
+void container_floating_move_to(struct sway_container *con,
+		double lx, double ly, bool snap) {
+	if (!sway_assert(container_is_floating(con),
+			"Expected a floating container")) {
+		return;
+	}
+	container_floating_translate(con, lx - con->pending.x, ly - con->pending.y, snap);
+	// The container can be anywhere in the unbounded canvas, only dragging it
+	// or a "move to workspace" command changes workspace.
+	if (con->dragging) {
+		container_floating_update_workspace(con);
+	}
+}
+
+void container_floating_set_dragging(struct sway_container *con, bool dragging) {
+	if (con->dragging == dragging) {
+		return;
+	}
+	con->dragging = dragging;
+	// Remove clip while dragging
+	node_set_dirty(&con->node);
+}
+
 
 void container_floating_move_to_center(struct sway_container *con) {
 	if (!sway_assert(container_is_floating(con),
 			"Expected a floating container")) {
 		return;
 	}
-	struct sway_workspace *ws = con->pending.workspace;
-	double new_lx = ws->x + (ws->width - con->pending.width) / 2;
-	double new_ly = ws->y + (ws->height - con->pending.height) / 2;
+	struct wlr_fbox vp;
+	floating_workspace_box(con, &vp);
+	double new_lx = vp.x + (vp.width - con->pending.width) / 2;
+	double new_ly = vp.y + (vp.height - con->pending.height) / 2;
 	container_floating_translate(con, new_lx - con->pending.x, new_ly - con->pending.y, false);
 }
 
@@ -1532,7 +1647,6 @@ static void container_fullscreen_workspace(struct sway_container *con) {
 				"Expected a non-fullscreen container")) {
 		return;
 	}
-	animation_set_type(ANIMATION_WINDOW_FULLSCREEN);
 
 	con->pending.fullscreen_mode = FULLSCREEN_WORKSPACE;
 	con->fullscreen = true;
@@ -1561,6 +1675,7 @@ static void container_fullscreen_workspace(struct sway_container *con) {
 
 	container_end_mouse_operation(con);
 	ipc_event_window(con, "fullscreen_mode");
+	transaction_set_animation(ANIMATION_WINDOW_FULLSCREEN);
 }
 
 static void container_fullscreen_global(struct sway_container *con) {
@@ -1568,13 +1683,14 @@ static void container_fullscreen_global(struct sway_container *con) {
 				"Expected a non-fullscreen container")) {
 		return;
 	}
-	animation_set_type(ANIMATION_WINDOW_FULLSCREEN);
 
 	root->fullscreen_global = con;
 	con->saved_x = con->pending.x;
 	con->saved_y = con->pending.y;
 	con->saved_width = con->pending.width;
 	con->saved_height = con->pending.height;
+	con->pending.fullscreen_mode = FULLSCREEN_GLOBAL;
+	con->fullscreen = false;
 
 	struct sway_seat *seat;
 	wl_list_for_each(seat, &server.input->seats, link) {
@@ -1584,9 +1700,9 @@ static void container_fullscreen_global(struct sway_container *con) {
 		}
 	}
 
-	con->pending.fullscreen_mode = FULLSCREEN_GLOBAL;
 	container_end_mouse_operation(con);
 	ipc_event_window(con, "fullscreen_mode");
+	transaction_set_animation(ANIMATION_WINDOW_FULLSCREEN);
 }
 
 void container_fullscreen_disable(struct sway_container *con) {
@@ -1594,23 +1710,18 @@ void container_fullscreen_disable(struct sway_container *con) {
 				"Expected a fullscreen container")) {
 		return;
 	}
-	animation_set_type(ANIMATION_WINDOW_FULLSCREEN);
 
 	con->pending.x = con->saved_x;
 	con->pending.y = con->saved_y;
 	con->pending.width = con->saved_width;
 	con->pending.height = con->saved_height;
 
+	// The saved position of a floating container may come from a different workspace
+	const bool recenter = con->pending.fullscreen_mode == FULLSCREEN_WORKSPACE &&
+		con->pending.workspace && container_is_floating(con);
 	if (con->pending.fullscreen_mode == FULLSCREEN_WORKSPACE) {
 		if (con->pending.workspace) {
 			con->pending.workspace->fullscreen = NULL;
-			if (container_is_floating(con)) {
-				struct sway_output *output =
-					container_floating_find_output(con);
-				if (con->pending.workspace->output != output) {
-					container_floating_move_to_center(con);
-				}
-			}
 		}
 	} else {
 		root->fullscreen_global = NULL;
@@ -1630,6 +1741,9 @@ void container_fullscreen_disable(struct sway_container *con) {
 	}
 
 	con->pending.fullscreen_mode = FULLSCREEN_NONE;
+	if (recenter && !workspace_container_visible(con->pending.workspace, con)) {
+		container_floating_move_to_center(con);
+	}
 	container_end_mouse_operation(con);
 	ipc_event_window(con, "fullscreen_mode");
 
@@ -1643,10 +1757,17 @@ void container_fullscreen_disable(struct sway_container *con) {
 			}
 		}
 	}
+	transaction_set_animation(ANIMATION_WINDOW_FULLSCREEN);
 }
 
 void container_set_fullscreen(struct sway_container *con,
 		enum sway_fullscreen_mode mode) {
+	if (mode != FULLSCREEN_NONE) {
+		con = container_get_active_container(con);
+		if (!con) {
+			return;
+		}
+	}
 	if (con->pending.fullscreen_mode == mode) {
 		return;
 	}
@@ -1679,6 +1800,9 @@ void container_set_fullscreen(struct sway_container *con,
 			if (con->pending.fullscreen_mode == FULLSCREEN_WORKSPACE) {
 				container_fullscreen_disable(con);
 			}
+			if (workspace->fullscreen) {
+				container_fullscreen_disable(workspace->fullscreen);
+			}
 			container_fullscreen_global(con);
 		}
 		break;
@@ -1688,7 +1812,8 @@ void container_set_fullscreen(struct sway_container *con,
 // This is only called for fullscreen_move_focus true follow, so disable
 // src->fullscreen when needed
 void container_pass_fullscreen(struct sway_container *src, struct sway_container *dst) {
-	if (src->pending.fullscreen_mode == dst->pending.fullscreen_mode) {
+	dst = container_get_active_container(dst);
+	if (!dst || src->pending.fullscreen_mode == dst->pending.fullscreen_mode) {
 		return;
 	}
 	enum sway_fullscreen_mode mode = src->pending.fullscreen_mode;
@@ -1730,7 +1855,8 @@ void container_set_fullscreen_container(struct sway_container *con,
 
 void container_set_fullscreen_application(struct sway_container *con,
 		enum sway_fullscreen_state mode) {
-	if (con->pending.fullscreen_application == mode) {
+	con = container_get_active_container(con);
+	if (!con || con->pending.fullscreen_application == mode) {
 		return;
 	}
 	switch (mode) {
@@ -1745,8 +1871,14 @@ void container_set_fullscreen_application(struct sway_container *con,
 	}
 }
 
+static void update_ancestors_fullscreen_layout(struct sway_container *parent);
+
 void container_set_fullscreen_layout(struct sway_container *con,
 		enum sway_fullscreen_state mode) {
+	con = container_get_active_container(con);
+	if (!con) {
+		return;
+	}
 	struct sway_workspace *workspace = con->pending.workspace;
 	if (!workspace) {
 		return;
@@ -1754,21 +1886,21 @@ void container_set_fullscreen_layout(struct sway_container *con,
 	if (layout_scale_enabled(workspace)) {
 		return;
 	}
-	animation_set_type(ANIMATION_WINDOW_FULLSCREEN);
 
 	container_set_fullscreen_application(con, mode);
 	con->pending.fullscreen_layout = mode;
 	if (con->pending.parent) {
 		node_set_dirty(&con->node);
+		update_ancestors_fullscreen_layout(con->pending.parent);
 		con = con->pending.parent;
 		con->pending.fullscreen_application = mode;
-		con->pending.fullscreen_layout = mode;
 	}
 	output_layer_shell_enable(workspace->output,
 		mode == FULLSCREEN_ENABLED ? LAYER_SHELL_OVERLAY : LAYER_SHELL_ALL);
 	arrange_workspace(workspace);
 	node_set_dirty(&workspace->node);
 	node_set_dirty(&con->node);
+	transaction_set_animation(ANIMATION_WINDOW_FULLSCREEN);
 }
 
 void container_handle_fullscreen_request(struct sway_container *con, bool enable) {
@@ -1917,22 +2049,30 @@ static void set_workspace(struct sway_container *container, void *data) {
 void container_insert_update_parent_fullscreen_layout(struct sway_container *parent,
 		struct sway_container *child) {
 	if (child->pending.fullscreen_layout == FULLSCREEN_ENABLED) {
-		parent->pending.fullscreen_layout = FULLSCREEN_ENABLED;
+		for (; parent; parent = parent->pending.parent) {
+			parent->pending.fullscreen_layout = FULLSCREEN_ENABLED;
+		}
+	}
+}
+
+static void update_ancestors_fullscreen_layout(struct sway_container *parent) {
+	for (; parent; parent = parent->pending.parent) {
+		parent->pending.fullscreen_layout = FULLSCREEN_DISABLED;
+		list_t *children = parent->pending.children;
+		for (int i = 0; i < children->length; ++i) {
+			struct sway_container *child = children->items[i];
+			if (child->pending.fullscreen_layout == FULLSCREEN_ENABLED) {
+				parent->pending.fullscreen_layout = FULLSCREEN_ENABLED;
+				break;
+			}
+		}
 	}
 }
 
 void container_detach_update_parent_fullscreen_layout(struct sway_container *parent,
 		struct sway_container *child) {
 	if (child->pending.fullscreen_layout == FULLSCREEN_ENABLED) {
-		parent->pending.fullscreen_layout = FULLSCREEN_DISABLED;
-		list_t *siblings = parent->pending.children;
-		for (int i = 0; i < siblings->length; ++i) {
-			struct sway_container *sibling = siblings->items[i];
-			if (sibling->pending.fullscreen_layout == FULLSCREEN_ENABLED) {
-				parent->pending.fullscreen_layout = FULLSCREEN_ENABLED;
-				return;
-			}
-		}
+		update_ancestors_fullscreen_layout(parent);
 	}
 }
 
@@ -2039,12 +2179,21 @@ void container_replace(struct sway_container *container,
 		root_scratchpad_remove_container(container);
 	}
 	if (container->pending.parent || container->pending.workspace) {
+		struct sway_workspace *workspace = container->pending.workspace;
 		float width_fraction = container->width_fraction;
 		float height_fraction = container->height_fraction;
 		container_add_sibling(container, replacement, 1);
 		container_detach(container);
 		replacement->width_fraction = width_fraction;
 		replacement->height_fraction = height_fraction;
+		replacement->toggle_size = container->toggle_size;
+		container->toggle_size.state = TOGGLE_STATE_NONE;
+		if (workspace && workspace->layout.pin.container == container) {
+			workspace->layout.pin.container = replacement;
+		}
+		if (workspace && workspace->layout.align_container == container) {
+			workspace->layout.align_container = replacement;
+		}
 	}
 	if (scratchpad) {
 		root_scratchpad_add_container(replacement, ws);
@@ -2062,33 +2211,33 @@ void container_replace(struct sway_container *container,
 	}
 }
 
+void container_raise_focus_chain(struct sway_seat *seat,
+		struct sway_container *con, struct sway_container *top) {
+	if (con != top && con->pending.parent) {
+		container_raise_focus_chain(seat, con->pending.parent, top);
+	}
+	seat_set_raw_focus(seat, &con->node);
+}
+
 struct sway_container *container_split(struct sway_container *child,
 		enum sway_container_layout layout) {
-#if 0
-	// i3 doesn't split singleton H/V containers
+	// i3 doesn't split singleton H/V containers: a group or a split with a
+	// single child changes its layout. Columns keep theirs
 	// https://github.com/i3/i3/blob/3cd1c45eba6de073bc4300eebb4e1cc1a0c4479a/src/tree.c#L354
-	if (child->pending.parent || child->pending.workspace) {
-		list_t *siblings = container_get_siblings(child);
-		if (siblings->length == 1) {
-			enum sway_container_layout current = container_parent_layout(child);
-			if (container_is_floating(child)) {
-				current = L_NONE;
-			}
-			if (current == L_HORIZ || current == L_VERT) {
-				if (child->pending.parent) {
-					child->pending.parent->pending.layout = layout;
-					container_update_representation(child->pending.parent);
-				} else {
-					layout_modifiers_set_mode(&child->pending.workspace->layout, layout);
-					workspace_update_representation(child->pending.workspace);
-				}
-				return child;
-			}
-		}
+	struct sway_container *parent = child->pending.parent;
+	if (layout_container_is_split(parent) && parent->pending.children->length == 1) {
+		parent->pending.layout = layout;
+		container_update_representation(parent);
+		node_set_dirty(&parent->node);
+		return parent;
 	}
-#endif
+
 	struct sway_seat *seat = input_manager_get_default_seat();
-	bool set_focus = (seat_get_focus(seat) == &child->node);
+	struct sway_node *focus = seat_get_focus(seat);
+	struct sway_container *focused = focus && focus->type == N_CONTAINER ?
+		focus->sway_container : NULL;
+	bool set_focus = focused &&
+		(focused == child || container_has_ancestor(focused, child));
 
 	if (container_is_floating(child) && child->view) {
 		view_set_tiled(child->view, true);
@@ -2105,6 +2254,10 @@ struct sway_container *container_split(struct sway_container *child,
 	cont->pending.x = child->pending.x;
 	cont->pending.y = child->pending.y;
 	cont->pending.layout = layout;
+	cont->current.x = child->current.x;
+	cont->current.y = child->current.y;
+	cont->current.width = child->current.width;
+	cont->current.height = child->current.height;
 
 	container_replace(child, cont);
 	container_add_child(cont, child);
@@ -2114,11 +2267,17 @@ struct sway_container *container_split(struct sway_container *child,
 		if (cont->pending.fullscreen_mode == FULLSCREEN_GLOBAL) {
 			seat_set_focus(seat, &child->node);
 		} else {
-			seat_set_raw_focus(seat, &child->node);
+			container_raise_focus_chain(seat, focused, child);
 		}
 	}
 
 	return cont;
+}
+
+void container_flatten(struct sway_container *container) {
+	struct sway_container *child = container->pending.children->items[0];
+	container_replace(container, child);
+	container_begin_destroy(container);
 }
 
 bool container_is_transient_for(struct sway_container *child,
@@ -2392,6 +2551,14 @@ struct sway_view *container_get_active_view(struct sway_container *container) {
 	return active ? active->view : NULL;
 }
 
+struct sway_container *container_get_active_container(struct sway_container *con) {
+	if (con->view) {
+		return con;
+	}
+	struct sway_view *view = container_get_active_view(con);
+	return view ? view->container : NULL;
+}
+
 struct sway_container *container_get_by_id(size_t id) {
 	struct sway_node *node = node_by_id(id);
 	return (node && node->type == N_CONTAINER && !node->destroying) ?
@@ -2425,10 +2592,7 @@ bool container_axes_in_viewport(struct sway_container *container, uint32_t axes)
 		return false;
 	}
 	struct wlr_box box_c, box_o;
-	container_get_box(container, &box_c);
-	float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
-	box_c.width *= scale;
-	box_c.height *= scale;
+	layout_container_global_wlr_box(container, false, &box_c);
 	bool floating = container_is_floating(container);
 	if (floating) {
 		root_get_box(root, &box_o);
@@ -2451,33 +2615,9 @@ bool container_in_viewport(struct sway_container *container) {
 void container_current_geometry(struct sway_container *con, struct wlr_fbox *geometry) {
 	struct sway_workspace *ws = con->pending.workspace ?
 		con->pending.workspace : con->current.workspace;
-	geometry->x = con->animation.x.animating ? con->animation.x.xt : con->pending.x;
-	geometry->y = con->animation.y.animating ? con->animation.y.xt : con->pending.y;
-	geometry->width = con->animation.w.animating ?
-		con->animation.w.xt : con->pending.width;
-	geometry->height = con->animation.h.animating ?
-		con->animation.h.xt : con->pending.height;
+	layout_container_global_box(con, true, geometry);
 	// Add the y offset if in the middle of a workspace switch
 	if (ws && !container_is_sticky_or_child(con)) {
 		geometry->y += workspace_switch_offset(ws);
-	}
-	if(layout_scale_enabled(ws)) {
-		double scale = (ws && ws->animation.s.animating) ?
-			ws->animation.s.xt : layout_scale_get(ws);
-		geometry->width *= scale;
-		geometry->height *= scale;
-		if (con->view && !con->pending.parent && ws && ws->output) {
-			// Floating window are special in scaled workspaces, because
-			// the virtual viewport is centered for them
-			struct wlr_box *area = workspace_get_output_area(ws);
-			const double ox = area ? area->x : ws->output->lx;
-			const double oy = area ? area->y : ws->output->ly;
-			const double ow = area ? area->width : ws->output->width;
-			const double oh = area ? area->height : ws->output->height;
-			const double minx = ox + 0.5 * (1.0 - scale) * ow;
-			geometry->x = minx + scale * (geometry->x - ox);
-			const double miny = oy + 0.5 * (1.0 - scale) * oh;
-			geometry->y = miny + scale * (geometry->y - oy);
-		}
 	}
 }

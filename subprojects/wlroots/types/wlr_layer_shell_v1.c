@@ -33,6 +33,7 @@ static void layer_surface_configure_destroy(
 static void layer_surface_reset(struct wlr_layer_surface_v1 *surface) {
 	surface->configured = false;
 	surface->initialized = false;
+	surface->scheduled.width = surface->scheduled.height = 0;
 
 	struct wlr_xdg_popup *popup, *popup_tmp;
 	wl_list_for_each_safe(popup, popup_tmp, &surface->popups, link) {
@@ -157,7 +158,9 @@ static void layer_surface_handle_set_anchor(struct wl_client *client,
 		wl_resource_post_error(resource,
 			ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR,
 			"invalid anchor %" PRIu32, anchor);
+		return;
 	}
+
 	struct wlr_layer_surface_v1 *surface =
 		wlr_layer_surface_v1_from_resource(resource);
 
@@ -245,7 +248,7 @@ static void layer_surface_handle_get_popup(struct wl_client *client,
 	struct wlr_xdg_popup *popup =
 		wlr_xdg_popup_from_resource(popup_resource);
 
-	if (!parent) {
+	if (!parent || !popup) {
 		return;
 	}
 	if (popup->parent != NULL) {
@@ -331,6 +334,8 @@ uint32_t wlr_layer_surface_v1_configure(struct wlr_layer_surface_v1 *surface,
 	zwlr_layer_surface_v1_send_configure(surface->resource,
 			configure->serial, configure->width,
 			configure->height);
+	surface->scheduled.width = width;
+	surface->scheduled.height = height;
 	return configure->serial;
 }
 

@@ -22,7 +22,7 @@
 #include "sway/server.h"
 #include "sway/swaynag.h"
 #include "sway/desktop/transaction.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/tree/root.h"
 #include "sway/tree/node.h"
 #include "sway/ipc-server.h"
@@ -179,6 +179,23 @@ void handler(int sig) {
 }
 #endif
 
+// Block the signals handled by the event loop (in init_signals()) before any
+// thread is created. A signal sent to the process goes to any thread that
+// doesn't block it, and a thread inherits the signal mask of its creator. The
+// renderer (e.g. the Vulkan driver) creates threads in server_init(), before
+// the event loop exists: if they don't block SIGTERM, one of them receives it
+// and the default action kills scroll, without a clean shutdown.
+static void block_handled_signals(void) {
+	sigset_t set;
+	sigemptyset(&set);
+	sigaddset(&set, SIGTERM);
+	sigaddset(&set, SIGINT);
+	pthread_sigmask(SIG_BLOCK, &set, NULL);
+
+	// Spawned processes must not inherit the blocked signals
+	pthread_atfork(NULL, NULL, restore_signals);
+}
+
 static void init_signals(void) {
 	wl_event_loop_add_signal(server.wl_event_loop, SIGTERM, term_signal, NULL);
 	wl_event_loop_add_signal(server.wl_event_loop, SIGINT, term_signal, NULL);
@@ -192,8 +209,6 @@ static void init_signals(void) {
 #ifdef INCLUDE_CRASH_HANDLER
 	signal(SIGSEGV, handler);
 #endif
-
-	pthread_atfork(NULL, NULL, restore_signals);
 }
 
 void enable_debug_flag(const char *flag) {
@@ -367,6 +382,8 @@ int main(int argc, char **argv) {
 
 	sway_log(SWAY_INFO, "Starting scroll version " SWAY_VERSION);
 
+	block_handled_signals();
+
 	if (!server_init(&server)) {
 		return 1;
 	}
@@ -429,6 +446,7 @@ shutdown:
 	sway_log(SWAY_INFO, "Shutting down scroll");
 
 	server_fini(&server);
+	animation_stop();
 	root_destroy(root);
 	root = NULL;
 	animation_destroy();

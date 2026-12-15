@@ -84,6 +84,8 @@ static const struct cmd_handler handlers[] = {
 	{ "fullscreen_on_request", cmd_fullscreen_on_request },
 	{ "gaps", cmd_gaps },
 	{ "hide_edge_borders", cmd_hide_edge_borders },
+	{ "import", cmd_import },
+	{ "infinite_speed_scale", cmd_infinite_speed_scale },
 	{ "input", cmd_input },
 	{ "lua", cmd_lua },
 	{ "lua_eval", cmd_lua_eval },
@@ -131,6 +133,7 @@ static const struct cmd_handler config_handlers[] = {
 	{ "fullscreen_movefocus", cmd_fullscreen_movefocus },
 	{ "gesture_scroll_enable", cmd_gesture_scroll_enable },
 	{ "gesture_scroll_fingers", cmd_gesture_scroll_fingers },
+	{ "gesture_scroll_friction", cmd_gesture_scroll_friction },
 	{ "gesture_scroll_sensitivity", cmd_gesture_scroll_sensitivity },
 	{ "gesture_scroll_sensitivity_mouse", cmd_gesture_scroll_sensitivity_mouse },
 	{ "include", cmd_include },
@@ -176,6 +179,7 @@ static const struct cmd_handler command_handlers[] = {
 	{ "filter", cmd_filter },
 	{ "fit_size", cmd_fit_size },
 	{ "floating", cmd_floating },
+	{ "floating_on_top", cmd_floating_on_top },
 	{ "focus_ring", cmd_focus_ring },
 	{ "fullscreen", cmd_fullscreen },
 	{ "inhibit_idle", cmd_inhibit_idle },
@@ -201,8 +205,10 @@ static const struct cmd_handler command_handlers[] = {
 	{ "set_size", cmd_set_size },
 	{ "shortcuts_inhibitor", cmd_shortcuts_inhibitor },
 	{ "space", cmd_space },
+	{ "split", cmd_split },
 	{ "sticky", cmd_sticky },
 	{ "swap", cmd_swap },
+	{ "tiling_drag_level", cmd_tiling_drag_level },
 	{ "title_format", cmd_title_format },
 	{ "toggle_size", cmd_toggle_size },
 	{ "trail", cmd_trail },
@@ -273,6 +279,17 @@ static void set_config_node(struct sway_node *node, bool node_overridden) {
 	}
 }
 
+static void containers_keep(list_t *containers, bool keep) {
+	for (int i = 0; containers && i < containers->length; ++i) {
+		struct sway_container *container = containers->items[i];
+		if (keep) {
+			node_ref(&container->node);
+		} else {
+			node_unref(&container->node);
+		}
+	}
+}
+
 list_t *execute_command(char *_exec, struct sway_seat *seat,
 		struct sway_container *con) {
 	char *cmd;
@@ -296,7 +313,15 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 		return NULL;
 	}
 
+	static int nesting = 0;
+	const struct sway_handler_context outer_context = config->handler_context;
+	++nesting;
+
 	config->handler_context.seat = seat;
+	if (con) {
+		node_ref(&con->node);
+	}
+	lua_flush_earlier_events();
 
 	do {
 		for (; isspace(*head); ++head) {}
@@ -312,8 +337,11 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 					free(error);
 					goto cleanup;
 				}
+				containers_keep(containers, false);
 				list_free(containers);
 				containers = criteria_get_containers(criteria);
+				// Make sure the containers are not freed until the command ends
+				containers_keep(containers, true);
 				head += strlen(criteria->raw);
 				criteria_destroy(criteria);
 				using_criteria = true;
@@ -356,7 +384,11 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 		}
 
 
-		if (!using_criteria) {
+		if (!using_criteria && con && con->node.destroying) {
+			// A previous command of the list destroyed it
+			list_add(res_list,
+					cmd_results_new(CMD_FAILURE, "No matching node."));
+		} else if (!using_criteria) {
 			if (con) {
 				set_config_node(&con->node, true);
 			} else {
@@ -364,6 +396,7 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 						false);
 			}
 			struct cmd_results *res = handler->handle(argc-1, argv+1);
+			lua_flush_events();
 			list_add(res_list, res);
 			if (res->status == CMD_INVALID) {
 				free_argv(argc, argv);
@@ -374,10 +407,16 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 					cmd_results_new(CMD_FAILURE, "No matching node."));
 		} else {
 			struct cmd_results *fail_res = NULL;
+			bool matched = false;
 			for (int i = 0; i < containers->length; ++i) {
 				struct sway_container *container = containers->items[i];
+				if (container->node.destroying) {
+					continue;
+				}
+				matched = true;
 				set_config_node(&container->node, true);
 				struct cmd_results *res = handler->handle(argc-1, argv+1);
+				lua_flush_events();
 				if (res->status == CMD_SUCCESS) {
 					free_cmd_results(res);
 				} else {
@@ -393,12 +432,24 @@ list_t *execute_command(char *_exec, struct sway_seat *seat,
 					}
 				}
 			}
-			list_add(res_list,
-					fail_res ? fail_res : cmd_results_new(CMD_SUCCESS, NULL));
+			if (!matched) {
+				list_add(res_list,
+						cmd_results_new(CMD_FAILURE, "No matching node."));
+			} else {
+				list_add(res_list,
+						fail_res ? fail_res : cmd_results_new(CMD_SUCCESS, NULL));
+			}
 		}
 		free_argv(argc, argv);
 	} while(head);
 cleanup:
+	if (con) {
+		node_unref(&con->node);
+	}
+	containers_keep(containers, false);
+	if (--nesting > 0) {
+		config->handler_context = outer_context;
+	}
 	free(exec);
 	list_free(containers);
 	return res_list;

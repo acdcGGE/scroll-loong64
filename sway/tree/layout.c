@@ -1,10 +1,12 @@
 #include "sway/tree/layout.h"
 #include "sway/output.h"
 #include "sway/tree/workspace.h"
+#include "sway/tree/filter.h"
 #include "sway/tree/virtual_output.h"
 #include "sway/tree/arrange.h"
 #include "sway/sway_text_node.h"
 #include "sway/input/seat.h"
+#include "sway/server.h"
 #include "util.h"
 #include <wayland-util.h>
 #include "sway/input/keyboard.h"
@@ -13,7 +15,7 @@
 #include "wlr/types/wlr_cursor.h"
 #include "sway/ipc-server.h"
 #include <libevdev/libevdev.h>
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/criteria.h"
 
 struct sway_trails {
@@ -50,7 +52,7 @@ enum wlr_direction layout_to_wlr_direction(enum sway_layout_direction dir) {
 
 double layout_get_default_width(struct sway_workspace *workspace) {
 	struct sway_output *output = workspace->output;
-	if (output && output->scroller_options.default_width > 0) {
+	if (output && output->scroller_options.default_width >= 0) {
 		return output->scroller_options.default_width;
 	}
 	return config->layout_default_width;
@@ -58,7 +60,7 @@ double layout_get_default_width(struct sway_workspace *workspace) {
 
 double layout_get_default_height(struct sway_workspace *workspace) {
 	struct sway_output *output = workspace->output;
-	if (output && output->scroller_options.default_height > 0) {
+	if (output && output->scroller_options.default_height >= 0) {
 		return output->scroller_options.default_height;
 	}
 	return config->layout_default_height;
@@ -85,13 +87,17 @@ static void fit_arrange_fractions_with_parent(struct sway_container *container);
 
 void layout_init(struct sway_workspace *workspace) {
 	layout_modifiers_init(workspace);
-	workspace->layout.overview = OVERVIEW_DISABLED;
-	workspace->layout.mem_scale = -1.0f;  // disabled
+	workspace->layout.overview.mode = OVERVIEW_DISABLED;
+	workspace->layout.overview.mem_scale = -1.0f;  // disabled
+	workspace->layout.overview.mem_pan_x = 0.0;
+	workspace->layout.overview.mem_pan_y = 0.0;
+	workspace->layout.overview.content = (struct wlr_fbox){0};
+	workspace->layout.overview.tiling_scale = 0.0;
+	workspace->layout.locked = true;
 	workspace->layout.align = ALIGN_NONE;
 	workspace->layout.align_axes = ALIGN_AXIS_NONE;
 	workspace->layout.align_container = NULL;
 	toggle_size_init(workspace);
-	ipc_event_scroller("new", workspace);
 }
 
 void layout_set_type(struct sway_workspace *workspace, enum sway_container_layout type) {
@@ -100,6 +106,28 @@ void layout_set_type(struct sway_workspace *workspace, enum sway_container_layou
 
 enum sway_container_layout layout_get_type(struct sway_workspace *workspace) {
 	return workspace->layout.type;
+}
+
+bool layout_container_is_toplevel(struct sway_container *container) {
+	return !container->view && !container->pending.parent &&
+		container->pending.workspace;
+}
+
+bool layout_container_is_split(struct sway_container *container) {
+	return container && !container->view && !layout_container_is_toplevel(container);
+}
+
+struct sway_container *layout_container_get_toplevel_child(struct sway_container *container) {
+	while (container->pending.parent && container->pending.parent->pending.parent) {
+		container = container->pending.parent;
+	}
+	return container->pending.parent ? container : NULL;
+}
+
+void layout_container_transpose(struct sway_container *container) {
+	container->pending.layout = container->pending.layout == L_HORIZ ? L_VERT : L_HORIZ;
+	container_update_representation(container);
+	node_set_dirty(&container->node);
 }
 
 static void set_view_dirty(struct sway_container *container, void *data) {
@@ -112,47 +140,12 @@ static void workspace_set_views_dirty(struct sway_workspace *workspace) {
 	workspace_for_each_container(workspace, set_view_dirty, NULL);
 }
 
-static void update_bounding_box(const struct sway_container *container, double *minx,
-		double *maxx, double *miny, double *maxy) {
-	if (container->pending.children) {
-		for (int i = 0; i < container->pending.children->length; ++i) {
-			const struct sway_container *con = container->pending.children->items[i];
-			update_bounding_box(con, minx, maxx, miny, maxy);
-		}
-	} else {
-		if (container->pending.x < *minx) {
-			*minx = container->pending.x;
-		}
-		if (container->pending.x + container->pending.width > *maxx) {
-			*maxx = container->pending.x + container->pending.width;
-		}
-		if (container->pending.y < *miny) {
-			*miny = container->pending.y;
-		}
-		if (container->pending.y + container->pending.height > *maxy) {
-			*maxy = container->pending.y + container->pending.height;
-		}
-	}
-}
-
-void layout_compute_bounding_box(list_t *children, double *minx, double *maxx,
-		double *miny, double *maxy) {
-	*minx = DBL_MAX;
-	*maxx = -DBL_MAX;
-	*miny = DBL_MAX;
-	*maxy = -DBL_MAX;
-	for (int i = 0; i < children->length; ++i) {
-		const struct sway_container *con = children->items[i];
-		update_bounding_box(con, minx, maxx, miny, maxy);
-	}
-}
-
 static void overview_jump_update_bounding_box(const struct sway_container *container, double *minx,
 		double *maxx, double *miny, double *maxy, double gaps) {
 	if (container->pending.children) {
 		for (int i = 0; i < container->pending.children->length; ++i) {
 			struct sway_container *con = container->pending.children->items[i];
-			if (!root->filters->container_filter(con->pending.workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			overview_jump_update_bounding_box(con, minx, maxx, miny, maxy, gaps);
@@ -174,28 +167,20 @@ static void overview_jump_update_bounding_box(const struct sway_container *conta
 }
 
 static void overview_jump_recompute_scale(struct sway_workspace *workspace) {
-	bool tiling_enabled = root->filters->workspace_tiling_filter(workspace,
-			root->filters->workspace_tiling_filter_data);
-	bool floating_enabled = root->filters->workspace_floating_filter(workspace,
-			root->filters->workspace_floating_filter_data);
 	double minx = DBL_MAX, maxx = -DBL_MAX, miny = DBL_MAX, maxy = -DBL_MAX;
-	if (floating_enabled) {
-		for (int i = 0; i < workspace->floating->length; ++i) {
-			struct sway_container *con = workspace->floating->items[i];
-			if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
-				continue;
-			}
-			overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, 0.0);
+	for (int i = 0; i < workspace->floating->length; ++i) {
+		struct sway_container *con = workspace->floating->items[i];
+		if (con->pending.filtered) {
+			continue;
 		}
+		overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, 0.0);
 	}
-	if (tiling_enabled) {
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
-				continue;
-			}
-			overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, workspace->gaps_inner);
+	for (int i = 0; i < workspace->tiling->length; ++i) {
+		struct sway_container *con = workspace->tiling->items[i];
+		if (con->pending.filtered) {
+			continue;
 		}
+		overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, workspace->gaps_inner);
 	}
 	const double maxw = maxx - minx;
 	const double maxh = maxy - miny;
@@ -209,73 +194,197 @@ static void overview_jump_recompute_scale(struct sway_workspace *workspace) {
 
 static void organize_jump_windows(struct sway_workspace *workspace);
 
-static void organize_jump_windows_apply_scale(struct sway_workspace *workspace);
+// The bounding box of every window of the workspace that is on the canvas,
+// tiled ones with their gaps. Returns false if there are none
+static bool overview_content_box(struct sway_workspace *workspace,
+		struct wlr_fbox *box) {
+	double minx = DBL_MAX, maxx = -DBL_MAX, miny = DBL_MAX, maxy = -DBL_MAX;
+	for (int i = 0; i < workspace->floating->length; ++i) {
+		struct sway_container *con = workspace->floating->items[i];
+		// Sticky and scratchpad containers are not on the canvas
+		if (con->pending.filtered || !layout_container_pans(con)) {
+			continue;
+		}
+		overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, 0.0);
+	}
+	for (int i = 0; i < workspace->tiling->length; ++i) {
+		struct sway_container *con = workspace->tiling->items[i];
+		if (con->pending.filtered) {
+			continue;
+		}
+		overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy,
+			workspace->gaps_inner);
+	}
+	if (maxx <= minx || maxy <= miny) {
+		return false;
+	}
+	*box = (struct wlr_fbox){
+		.x = minx, .y = miny, .width = maxx - minx, .height = maxy - miny,
+	};
+	return true;
+}
+
+static void transform_anchor(struct sway_workspace *workspace, double *ax, double *ay);
+
+static bool fbox_equal(const struct wlr_fbox *a, const struct wlr_fbox *b) {
+	const double epsilon = 0.01;
+	return fabs(a->x - b->x) < epsilon && fabs(a->y - b->y) < epsilon &&
+		fabs(a->width - b->width) < epsilon &&
+		fabs(a->height - b->height) < epsilon;
+}
+
+// Is `inner` inside of `outer`, with tolerance `margin`?
+static bool fbox_contains(const struct wlr_fbox *outer,
+		const struct wlr_fbox *inner, double margin) {
+	return inner->x >= outer->x - margin && inner->y >= outer->y - margin &&
+		inner->x + inner->width <= outer->x + outer->width + margin &&
+		inner->y + inner->height <= outer->y + outer->height + margin;
+}
+
+static void workspace_view_area(struct sway_workspace *workspace,
+		struct wlr_fbox *area) {
+	const struct wlr_box *usable = workspace_get_output_usable_area(workspace);
+	*area = (struct wlr_fbox){
+		.x = workspace->output->lx + usable->x,
+		.y = workspace->output->ly + usable->y,
+		.width = usable->width,
+		.height = usable->height,
+	};
+}
+
+// Computes the scale and pan that show every window of the workspace, tiled
+// or floating, wherever they are on the canvas.
+//
+// Tiling windows are arranged with no pan, using `tiling_scale`, which is the
+// scale that fits them in the viewport. That scale causes an arrangement for
+// every tiled window, and now we compute the camera's pan and scale from it.
+//
+// - If everything was already in view before the overview, nothing moves.
+// - If everything is in view using the tiling scale, we use that scale and
+//   zero pan.
+// - Otherwise compute the bounding box of every window, and center it in the
+//   viewport, scaled down to fit.
+//
+// The camera is only computed when content changes, so the viewport can be
+// panned in overview. An exception is dragging; the content would change
+// under the pointer but we only recompute when dragging ends
+void layout_overview_recompute_camera(struct sway_workspace *workspace) {
+	struct sway_scroller *layout = &workspace->layout;
+	const double tiling_scale = layout->overview.tiling_scale;
+	if (layout_overview_mode(workspace) != OVERVIEW_ALL || tiling_scale <= 0.0 ||
+			layout_dragging()) {
+		return;
+	}
+	struct wlr_fbox content = {0};
+	const bool empty = !overview_content_box(workspace, &content);
+	const double ww = workspace->width, wh = workspace->height;
+	if (ww <= 0.0 || wh <= 0.0) {
+		return;
+	}
+	// Tolerance for the sizes computed from layout fractions
+	const double margin = 1.0;
+	double ax, ay;
+	transform_anchor(workspace, &ax, &ay);
+	struct wlr_fbox area;
+	workspace_view_area(workspace, &area);
+	// Box of the tiling overview
+	const struct wlr_fbox home = {
+		.x = ax + (area.x - ax) / tiling_scale,
+		.y = ay + (area.y - ay) / tiling_scale,
+		.width = area.width / tiling_scale,
+		.height = area.height / tiling_scale,
+	};
+	// Box of the viewport before overview, if it was not scaled
+	const struct wlr_fbox seen = {
+		.x = area.x - layout->overview.mem_pan_x,
+		.y = area.y - layout->overview.mem_pan_y,
+		.width = area.width,
+		.height = area.height,
+	};
+	double scale, pan_x, pan_y;
+	if (tiling_scale >= 1.0 && (empty || fbox_contains(&seen, &content, margin))) {
+		// Everything was already in view
+		scale = 1.0;
+		pan_x = layout->overview.mem_pan_x;
+		pan_y = layout->overview.mem_pan_y;
+	} else if (empty || fbox_contains(&home, &content, margin)) {
+		// The tling overview covers everything
+		scale = tiling_scale;
+		pan_x = pan_y = 0.0;
+	} else {
+		scale = fmin(fmin(ww / content.width, wh / content.height), 1.0);
+		// Center of the content at the center of the workspace box:
+		// Wc = A + scale * (Bc + pan - A)
+		pan_x = (workspace->x + 0.5 * ww - ax) / scale -
+			(content.x + 0.5 * content.width) + ax;
+		pan_y = (workspace->y + 0.5 * wh - ay) / scale -
+			(content.y + 0.5 * content.height) + ay;
+	}
+	if (fbox_equal(&content, &layout->overview.content) &&
+			layout->overview.width == workspace->width &&
+			layout->overview.height == workspace->height &&
+			layout_scale_get(workspace) == scale) {
+		return;
+	}
+	layout->overview.content = content;
+	layout->overview.width = workspace->width;
+	layout->overview.height = workspace->height;
+
+	if (layout_scale_get(workspace) != scale) {
+		workspace->scale = scale;
+		node_set_dirty(&workspace->node);
+		workspace_set_views_dirty(workspace);
+	}
+	if (workspace->pan.x != pan_x || workspace->pan.y != pan_y) {
+		workspace->pan.x = pan_x;
+		workspace->pan.y = pan_y;
+		node_set_dirty(&workspace->node);
+	}
+}
+
+static double toplevel_extent(struct sway_container *column, bool horizontal,
+		double gaps) {
+	double size = 0.0;
+	for (int i = 0; i < column->pending.children->length; ++i) {
+		struct sway_container *child = column->pending.children->items[i];
+		size += (horizontal ? child->pending.height : child->pending.width) + 2 * gaps;
+	}
+	return size;
+}
 
 void layout_overview_recompute_scale(struct sway_workspace *workspace) {
-	enum sway_layout_overview mode = layout_overview_mode(workspace);
-	if (workspace->tiling->length == 0 && mode == OVERVIEW_TILING) {
+	if (workspace->tiling->length == 0 && workspace->floating->length == 0) {
 		return;
 	}
-	if (workspace->floating->length == 0 && mode == OVERVIEW_FLOATING) {
+	if (layout_overview_mode(workspace) == OVERVIEW_JUMP) {
+		organize_jump_windows(workspace);
+		overview_jump_recompute_scale(workspace);
 		return;
 	}
-	if ((mode == OVERVIEW_ALL || mode == OVERVIEW_JUMP) &&
-		workspace->tiling->length == 0 && workspace->floating->length == 0) {
+	if (layout_dragging()) {
+		// The overview does not follow the content while dragging
 		return;
 	}
 	const int gaps = workspace->gaps_inner;
-	if (mode == OVERVIEW_JUMP) {
-		organize_jump_windows(workspace);
-		overview_jump_recompute_scale(workspace);
-		organize_jump_windows_apply_scale(workspace);
-		return;
-	}
-	double fw, fh;
-	const double ww = workspace->width;
-	const double wh = workspace->height;
-	if (mode == OVERVIEW_FLOATING) {
-		double minx, maxx, miny, maxy;
-		layout_compute_bounding_box(workspace->floating, &minx, &maxx, &miny, &maxy);
-		fw = maxx - minx;
-		fh = maxy - miny;
-	} else {
-		fw = ww, fh = wh;
-	}
+	const bool horizontal = layout_get_type(workspace) == L_HORIZ;
 	double maxw = 0.0, maxh = 0.0;
-	if (mode == OVERVIEW_TILING || mode == OVERVIEW_ALL) {
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			const struct sway_container *con = workspace->tiling->items[i];
-			if (con->pending.layout == L_VERT) {
-				maxw += con->pending.width + 2 * gaps;
-				double h = 0.0;
-				for (int j = 0; j < con->pending.children->length; ++j) {
-					const struct sway_container *view = con->pending.children->items[j];
-					h += view->pending.height + 2 * gaps;
-				}
-				if (h > maxh) {
-					maxh = h;
-				}
-			} else {
-				maxh += con->pending.height + 2 * gaps;
-				double w = 0.0;
-				for (int j = 0; j < con->pending.children->length; ++j) {
-					const struct sway_container *view = con->pending.children->items[j];
-					w += view->pending.width + 2 * gaps;
-				}
-				if (w > maxw) {
-					maxw = w;
-				}
-			}
+	for (int i = 0; i < workspace->tiling->length; ++i) {
+		struct sway_container *con = workspace->tiling->items[i];
+		const double along = (horizontal ? con->pending.width : con->pending.height) + 2 * gaps;
+		const double across = toplevel_extent(con, horizontal, gaps);
+		if (horizontal) {
+			maxw += along;
+			maxh = fmax(maxh, across);
+		} else {
+			maxh += along;
+			maxw = fmax(maxw, across);
 		}
 	}
-	if (maxw < fw) {
-		maxw = fw;
-	}
-	if (maxh < fh) {
-		maxh = fh;
-	}
-	double scale = fmin(fmin(ww / maxw, wh / maxh), 1.0);
-	if (layout_scale_get(workspace) != scale) {
+	const double scale =
+		fmin(fmin(workspace->width / maxw, workspace->height / maxh), 1.0);
+	workspace->layout.overview.tiling_scale = scale;
+	if (!layout_scale_enabled(workspace)) {
+		// An overview is arranged as a scaled workspace
 		workspace->scale = scale;
 		node_set_dirty(&workspace->node);
 		workspace_set_views_dirty(workspace);
@@ -290,37 +399,22 @@ static void overview_push_container_position(struct sway_container *container, v
 static void overview_pop_container_position(struct sway_container *container, void *data) {
 	container->pending.x = container->overview.x;
 	container->pending.y = container->overview.y;
+	node_set_dirty(&container->node);
 }
 
-static void overview_push_positions(struct sway_workspace *workspace,
-		enum sway_layout_overview mode) {
+static void overview_push_positions(struct sway_workspace *workspace) {
 	for (int i = 0; i < workspace->tiling->length; ++i) {
 		struct sway_container *container = workspace->tiling->items[i];
 		overview_push_container_position(container, NULL);
 		container_for_each_child(container, overview_push_container_position, NULL);
 	}
-	if (mode == OVERVIEW_FLOATING) {
-		for (int i = 0; i < workspace->floating->length; ++i) {
-			struct sway_container *container = workspace->floating->items[i];
-			overview_push_container_position(container, NULL);
-			container_for_each_child(container, overview_push_container_position, NULL);
-		}
-	}
 }
 
-static void overview_pop_positions(struct sway_workspace *workspace,
-		enum sway_layout_overview mode) {
+static void overview_pop_positions(struct sway_workspace *workspace) {
 	for (int i = 0; i < workspace->tiling->length; ++i) {
 		struct sway_container *container = workspace->tiling->items[i];
 		overview_pop_container_position(container, NULL);
 		container_for_each_child(container, overview_pop_container_position, NULL);
-	}
-	if (mode == OVERVIEW_FLOATING) {
-		for (int i = 0; i < workspace->floating->length; ++i) {
-			struct sway_container *container = workspace->floating->items[i];
-			overview_pop_container_position(container, NULL);
-			container_for_each_child(container, overview_pop_container_position, NULL);
-		}
 	}
 }
 
@@ -330,10 +424,14 @@ void layout_overview_set(struct sway_workspace *workspace, enum sway_layout_over
 		return;
 	}
 	if (cur != OVERVIEW_DISABLED) {
-		overview_pop_positions(workspace, cur);
-		// Disable and restore old scale value
-		workspace->layout.overview = OVERVIEW_DISABLED;
-		workspace->scale = workspace->layout.mem_scale;
+		overview_pop_positions(workspace);
+		// Disable and restore old scale value, and where the viewport was
+		workspace->layout.overview.mode = OVERVIEW_DISABLED;
+		workspace->scale = workspace->layout.overview.mem_scale;
+		// A locked workspace has zero pan
+		const bool locked = layout_locked(workspace);
+		workspace->pan.x = locked ? 0.0 : workspace->layout.overview.mem_pan_x;
+		workspace->pan.y = locked ? 0.0 : workspace->layout.overview.mem_pan_y;
 		node_set_dirty(&workspace->node);
 		workspace_set_views_dirty(workspace);
 		struct sway_seat *seat = input_manager_current_seat();
@@ -343,43 +441,57 @@ void layout_overview_set(struct sway_workspace *workspace, enum sway_layout_over
 			output_layer_shell_enable(workspace->output, LAYER_SHELL_OVERLAY);
 		}
 		bool fs_focused = ws_focused && focus->fullscreen;
-		bool fs = workspace->layout.fullscreen || fs_focused;
+		bool fs = workspace->layout.overview.fullscreen || fs_focused;
 		if (ws_focused && fs) {
 			if (fs_focused) {
 				container_set_fullscreen(focus, FULLSCREEN_WORKSPACE);
 				arrange_root();
-			} else if (workspace->layout.fullscreen) {
+			} else if (workspace->layout.overview.fullscreen) {
 				if (config->fullscreen_movefocus == FULLSCREEN_MOVEFOCUS_FOLLOW) {
 					container_set_fullscreen(focus, FULLSCREEN_WORKSPACE);
 				} else {
-					container_set_fullscreen(workspace->layout.fullscreen, FULLSCREEN_NONE);
+					container_set_fullscreen(workspace->layout.overview.fullscreen, FULLSCREEN_NONE);
 				}
 				arrange_root();
 			}
-		} else if (workspace->layout.fullscreen) {
-			container_set_fullscreen(workspace->layout.fullscreen, FULLSCREEN_WORKSPACE);
+		} else if (workspace->layout.overview.fullscreen) {
+			container_set_fullscreen(workspace->layout.overview.fullscreen, FULLSCREEN_WORKSPACE);
 			arrange_root();
 		}
 	} else {
-		overview_push_positions(workspace, mode);
+		overview_push_positions(workspace);
 		output_layer_shell_enable(workspace->output, LAYER_SHELL_ALL);
-		workspace->layout.mem_scale = layout_scale_get(workspace);
-		workspace->layout.overview = mode;
-		workspace->layout.fullscreen = workspace->fullscreen;
+		workspace->layout.overview.mem_scale = layout_scale_get(workspace);
+		workspace->layout.overview.mem_pan_x = workspace->pan.x;
+		workspace->layout.overview.mem_pan_y = workspace->pan.y;
+		// The camera needs to be computed
+		workspace->layout.overview.content = (struct wlr_fbox){0};
+		workspace->layout.overview.tiling_scale = 0.0;
+		if (mode == OVERVIEW_JUMP) {
+			// Jump places every window around the center of the workspace
+			// box, as seen with no pan
+			workspace->pan.x = workspace->pan.y = 0.0;
+		}
+		workspace->layout.overview.mode = mode;
+		workspace->layout.overview.fullscreen = workspace->fullscreen;
 		node_set_dirty(&workspace->node);
 		if (workspace->fullscreen) {
 			container_fullscreen_disable(workspace->fullscreen);
 			arrange_root();
 		}
 	}
+	arrange_workspace(workspace);
+	if (cur == OVERVIEW_ALL) {
+		layout_show_focus(workspace);
+	}
 	if (!root->jumping) {
-		animation_set_type(ANIMATION_OVERVIEW);
+		transaction_set_animation(ANIMATION_OVERVIEW);
 		ipc_event_scroller("overview", workspace);
 	}
 }
 
 enum sway_layout_overview layout_overview_mode(struct sway_workspace *workspace) {
-	return workspace->layout.overview;
+	return workspace->layout.overview.mode;
 }
 
 bool layout_overview_workspaces_enabled() {
@@ -409,16 +521,21 @@ static void workspace_name_decoration(struct sway_workspace *ws, bool enable) {
 	wlr_scene_node_set_enabled(&ws->jump.name_tree->node, true);
 }
 
-static void overview_workspaces_recompute_scale(struct sway_output *output) {
-	const struct wlr_box *usable_area = &output->usable_area;
+static void overview_virtual_output_recompute_scale(struct sway_virtual_output *vo) {
+	struct sway_output *output = vo->output;
+	const struct wlr_box *usable_area = &vo->usable_area;
 	const double left = usable_area->x;
 	const double top = usable_area->y;
-	const double width = output->width;
-	const double height = output->height;
-	const int length = output->workspaces->length;
+	const double width = vo->output_area.width;
+	const double height = vo->output_area.height;
+	const int length = vo->workspaces->length;
+	if (length == 0 || width <= 0 || height <= 0) {
+		return;
+	}
 	const int rows = ceil(sqrt(length));
-	const double scale = fmin((usable_area->width - config->workspace_labels_height * (rows + 1)) / (rows * width),
-		(usable_area->height - config->workspace_labels_height * (rows + 1)) / (rows * height));
+	const double scale = fmax(0.0, fmin(
+		(usable_area->width - config->workspace_labels_height * (rows + 1)) / (rows * width),
+		(usable_area->height - config->workspace_labels_height * (rows + 1)) / (rows * height)));
 	const int per_row = length / rows;
 	int remain = length % rows;
 	int j = 0;
@@ -431,16 +548,20 @@ static void overview_workspaces_recompute_scale(struct sway_output *output) {
 		const double gapx = (usable_area->width - cols * scale * width) / (cols + 1);
 		const double gapy = (usable_area->height - rows * scale * height) / (rows + 1);
 		for (int c = 0; c < cols; ++c) {
-			struct sway_workspace *child = output->workspaces->items[j++];
+			struct sway_workspace *child = vo->workspaces->items[j++];
 			wlr_scene_node_reparent(&child->jump.text_tree->node, output->layers.shell_overlay);
 			wlr_scene_node_reparent(&child->jump.name_tree->node, output->layers.shell_overlay);
-			child->layout.fullscreen = child->fullscreen;
+			// Only save fullscreen state when entering overview, not on a
+			// recompute (it has already been disabled)
+			if (wlr_scene_node_info_get_workspace(&child->layers.tiling->node) != child) {
+				child->layout.overview.fullscreen = child->fullscreen;
+			}
 			child->jump.x = round(left + gapx + c * (scale * width + gapx));
 			child->jump.y = round(top + gapy + r * (scale * height + gapy));
 			child->jump.width = ceil(scale * width);
 			child->jump.height = ceil(scale * height);
 			child->jump.scale = scale;
-			child->layers.tiling->node.info.workspace = child;
+			wlr_scene_node_info_set_workspace(&child->layers.tiling->node, child);
 			node_set_dirty(&child->node);
 			if (child->fullscreen) {
 				container_set_fullscreen(child->fullscreen, FULLSCREEN_NONE);
@@ -449,7 +570,25 @@ static void overview_workspaces_recompute_scale(struct sway_output *output) {
 			workspace_name_decoration(child, true);
 			for (int f = 0; f < child->floating->length; ++f) {
 				struct sway_container *con = child->floating->items[f];
-				con->scene_tree->node.info.workspace = child;
+				wlr_scene_node_info_set_workspace(&con->scene_tree->node, child);
+			}
+		}
+	}
+}
+
+static void overview_workspaces_recompute_scale(struct sway_output *output) {
+	output_virtual_outputs_update_geometry(output);
+	for (int i = 0; i < output->virtual_outputs->length; ++i) {
+		struct sway_virtual_output *vo = output->virtual_outputs->items[i];
+		if (vo->children[0]) {
+			continue;
+		}
+		overview_virtual_output_recompute_scale(vo);
+		if (!virtual_output_is_visible(vo)) {
+			for (int j = 0; j < vo->workspaces->length; ++j) {
+				struct sway_workspace *ws = vo->workspaces->items[j];
+				wlr_scene_node_set_enabled(&ws->jump.text_tree->node, false);
+				workspace_name_decoration(ws, false);
 			}
 		}
 	}
@@ -466,6 +605,13 @@ void layout_overview_workspaces_recompute_scale() {
 	}
 }
 
+// Make a copy of the output's workspaces for loops that may destroy some of them
+static list_t *output_workspaces_copy(struct sway_output *output) {
+	list_t *workspaces = create_list();
+	list_cat(workspaces, output->workspaces);
+	return workspaces;
+}
+
 void layout_overview_workspaces(bool on) {
 	if ((root->overview && on) || (!root->overview && !on)) {
 		return;
@@ -476,29 +622,36 @@ void layout_overview_workspaces(bool on) {
 		if (layout_overview_workspaces_enabled()) {
 			overview_workspaces_recompute_scale(output);
 		} else {
-			for (int j = 0; j < output->current.workspaces->length; ++j) {
-				struct sway_workspace *child = output->current.workspaces->items[j];
+			list_t *workspaces = output_workspaces_copy(output);
+			for (int j = 0; j < workspaces->length; ++j) {
+				struct sway_workspace *child = workspaces->items[j];
+				if (child->node.destroying) {
+					continue;
+				}
 				workspace_name_decoration(child, false);
 				wlr_scene_node_reparent(&child->jump.text_tree->node, root->staging);
 				wlr_scene_node_reparent(&child->jump.name_tree->node, root->staging);
-				child->layers.tiling->node.info.workspace = NULL;
+				wlr_scene_node_info_set_workspace(&child->layers.tiling->node, NULL);
 				node_set_dirty(&child->node);
-				if (child->layout.fullscreen) {
-					container_set_fullscreen(child->layout.fullscreen, FULLSCREEN_WORKSPACE);
+				if (child->layout.overview.fullscreen) {
+					container_set_fullscreen(child->layout.overview.fullscreen, FULLSCREEN_WORKSPACE);
 					arrange_root();
 				}
 				for (int f = 0; f < child->floating->length; ++f) {
 					struct sway_container *con = child->floating->items[f];
-					con->scene_tree->node.info.workspace = NULL;
+					wlr_scene_node_info_set_workspace(&con->scene_tree->node, NULL);
 				}
 				// Clean-up empty, non-active workspaces when we exit workspaces overview mode
 				workspace_consider_destroy(child);
 			}
+			list_free(workspaces);
 			output_damage_whole(output);
 		}
 	}
+	ipc_event_workspace(NULL, NULL, "reload");
 }
 
+// Screen to global and finds and returns the workspace for the point
 bool layout_overview_workspaces_map_coordinates(struct sway_workspace **workspace, double *lx, double *ly) {
 	if (!layout_overview_workspaces_enabled()) {
 		return true;
@@ -509,12 +662,12 @@ bool layout_overview_workspaces_map_coordinates(struct sway_workspace **workspac
 		const double y = *ly - output->ly;
 		for (int j = 0; j < output->workspaces->length; ++j) {
 			struct sway_workspace *child = output->workspaces->items[j];
+			if (!virtual_output_is_visible(child->virtual_output)) {
+				continue;
+			}
 			if (x >= child->jump.x && x < child->jump.x + child->jump.width &&
 				y >= child->jump.y && y < child->jump.y + child->jump.height) {
-				const double rx = (x - child->jump.x) / child->jump.width * output->width;
-				const double ry = (y - child->jump.y) / child->jump.height * output->height;
-				*lx = rx + output->lx;
-				*ly = ry + output->ly;
+				layout_overview_workspaces_screen_to_global(child, lx, ly);
 				*workspace = child;
 				return true;
 			}
@@ -523,34 +676,43 @@ bool layout_overview_workspaces_map_coordinates(struct sway_workspace **workspac
 	return false;
 }
 
-// Map a global point (for example cursor) to a point in the local coordinate system of
-// the workspace in overview mode
-void layout_overview_workspaces_global_to_local(struct sway_workspace *workspace, double *x, double *y) {
-	if (!workspace || !workspace->output) {
+void layout_overview_workspaces_global_to_screen(struct sway_workspace *workspace, double *x, double *y) {
+	if (!layout_overview_workspaces_enabled() || !workspace || !workspace->output) {
 		return;
 	}
 	struct sway_output *output = workspace->output;
-	const double lx = *x - output->lx;
-	const double ly = *y - output->ly;
-	const double rx = workspace->jump.x + lx / output->width * workspace->jump.width;
-	const double ry = workspace->jump.y + ly / output->height * workspace->jump.height;
+	struct wlr_box *area = workspace_get_output_area(workspace);
+	if (!area || area->width <= 0 || area->height <= 0) {
+		return;
+	}
+	const double lx = *x - area->x;
+	const double ly = *y - area->y;
+	const double rx = workspace->jump.x + lx / area->width * workspace->jump.width;
+	const double ry = workspace->jump.y + ly / area->height * workspace->jump.height;
 	*x = rx + output->lx;
 	*y = ry + output->ly;
 }
 
-// Map a local point (for example container vertex or transformed cursor) to a point
-// in the global coordinate system of the workspace
-void layout_overview_workspaces_local_to_global(struct sway_workspace *workspace, double *x, double *y) {
-	if (!workspace || !workspace->output) {
+void layout_overview_workspaces_screen_to_global(struct sway_workspace *workspace, double *x, double *y) {
+	if (!layout_overview_workspaces_enabled() || !workspace || !workspace->output) {
 		return;
 	}
 	struct sway_output *output = workspace->output;
+	struct wlr_box *area = workspace_get_output_area(workspace);
+	if (!area || workspace->jump.width <= 0 || workspace->jump.height <= 0) {
+		return;
+	}
 	const double lx = *x - output->lx;
 	const double ly = *y - output->ly;
-	const double rx = (lx - workspace->jump.x) / workspace->jump.width * output->width;
-	const double ry = (ly - workspace->jump.y) / workspace->jump.height * output->height;
-	*x = rx + output->lx;
-	*y = ry + output->ly;
+	const double rx = (lx - workspace->jump.x) / workspace->jump.width * area->width;
+	const double ry = (ly - workspace->jump.y) / workspace->jump.height * area->height;
+	*x = rx + area->x;
+	*y = ry + area->y;
+}
+
+double layout_overview_workspaces_scale(struct sway_workspace *workspace) {
+	return layout_overview_workspaces_enabled() && workspace &&
+		workspace->jump.scale > 0.0 ? workspace->jump.scale : 1.0;
 }
 
 void layout_scale_set(struct sway_workspace *workspace, double scale) {
@@ -561,6 +723,9 @@ void layout_scale_set(struct sway_workspace *workspace, double scale) {
 		workspace->scale = scale;
 		node_set_dirty(&workspace->node);
 		workspace_set_views_dirty(workspace);
+		arrange_workspace(workspace);
+		// When in Infinite mode, the focused window may have been left out of view
+		layout_show_focus(workspace);
 		ipc_event_scroller("scale", workspace);
 	}
 }
@@ -573,6 +738,8 @@ void layout_scale_reset(struct sway_workspace *workspace) {
 		workspace->scale = -1.0;
 		node_set_dirty(&workspace->node);
 		workspace_set_views_dirty(workspace);
+		arrange_workspace(workspace);
+		layout_show_focus(workspace);
 		ipc_event_scroller("scale", workspace);
 	}
 }
@@ -613,6 +780,8 @@ void layout_default_modifiers_set_default(struct sway_scroller_modifiers *modifi
 		modifiers->center_vertical = false;
 		modifiers->floating_set = true;
 		modifiers->floating = false;
+		modifiers->infinite_set = true;
+		modifiers->infinite = false;
 	}
 }
 
@@ -660,6 +829,27 @@ static void modifiers_merge(struct sway_scroller_modifiers *dst, struct sway_scr
 		dst->floating_set = true;
 		dst->set = true;
 	}
+	if (src->infinite_set) {
+		dst->infinite = src->infinite;
+		dst->infinite_set = true;
+		dst->set = true;
+	}
+}
+
+static void virtual_output_config_merge(struct sway_virtual_output *vo,
+		struct sway_scroller_modifiers *modifiers,
+		enum sway_container_layout *type) {
+	if (!vo) {
+		return;
+	}
+	virtual_output_config_merge(vo->parent, modifiers, type);
+	struct virtual_output_config *voc = virtual_output_find_config(vo->name);
+	if (voc) {
+		modifiers_merge(modifiers, &voc->layout_default_modifiers);
+		if (voc->layout_type != L_NONE) {
+			*type = voc->layout_type;
+		}
+	}
 }
 
 void layout_modifiers_init(struct sway_workspace *workspace) {
@@ -668,6 +858,8 @@ void layout_modifiers_init(struct sway_workspace *workspace) {
 	if (workspace && workspace->output) {
 		modifiers_merge(&modifiers, &workspace->output->scroller_options.default_modifiers);
 		layout->type = output_get_default_layout(workspace->output);
+		virtual_output_config_merge(workspace->virtual_output, &modifiers,
+				&layout->type);
 	} else {
 		if (config->default_layout != L_NONE) {
 			layout->type = config->default_layout;
@@ -687,6 +879,7 @@ void layout_modifiers_init(struct sway_workspace *workspace) {
 	layout->modifiers.center_horizontal = modifiers.center_horizontal;
 	layout->modifiers.center_vertical = modifiers.center_vertical;
 	layout->modifiers.floating = modifiers.floating;
+	layout->modifiers.infinite = modifiers.infinite;
 }
 
 void layout_modifiers_set_reorder(struct sway_workspace *workspace, enum sway_layout_reorder reorder) {
@@ -766,16 +959,35 @@ bool layout_modifiers_get_center_vertical(struct sway_workspace *workspace) {
 	return workspace->layout.modifiers.center_vertical;
 }
 
+static void locked_changed(struct sway_workspace *workspace, bool was_locked);
+
 void layout_modifiers_set_floating(struct sway_workspace *workspace, bool floating) {
 	if (!workspace || workspace->layout.modifiers.floating == floating) {
 		return;
 	}
+	// floating mode overrides the viewport lock
+	const bool was_locked = layout_locked(workspace);
 	workspace->layout.modifiers.floating = floating;
+	locked_changed(workspace, was_locked);
 	ipc_event_scroller("floating", workspace);
 }
 
 bool layout_modifiers_get_floating(struct sway_workspace *workspace) {
 	return workspace ? workspace->layout.modifiers.floating : false;
+}
+
+void layout_modifiers_set_infinite(struct sway_workspace *workspace, bool infinite) {
+	if (!workspace || workspace->layout.modifiers.infinite == infinite) {
+		return;
+	}
+	const bool was_locked = layout_locked(workspace);
+	workspace->layout.modifiers.infinite = infinite;
+	locked_changed(workspace, was_locked);
+	ipc_event_scroller("infinite", workspace);
+}
+
+bool layout_modifiers_get_infinite(struct sway_workspace *workspace) {
+	return workspace ? workspace->layout.modifiers.infinite : false;
 }
 
 void layout_workspace_set_align(struct sway_workspace *workspace, enum sway_layout_align align) {
@@ -815,6 +1027,10 @@ struct sway_container *layout_workspace_get_align_container(struct sway_workspac
 bool layout_alignment_keep(struct sway_workspace *workspace, struct sway_container *container) {
 	if (layout_workspace_get_align(workspace) == ALIGN_ALWAYS) {
 		return true;
+	}
+	struct sway_container *child = layout_container_get_toplevel_child(container);
+	if (child) {
+		container = child;
 	}
 	uint32_t axes = layout_workspace_get_align_axes(workspace);
 	if (axes == ALIGN_AXIS_NONE) {
@@ -860,18 +1076,17 @@ static void position_new_container(struct sway_workspace *workspace,
 
 	int active_idx = list_find(children, active);
 	if (active_idx >= 0) {
-		double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
 		double distance = 0;
 		if (layout_modifiers_get_mode(workspace) == L_HORIZ) {
 			if (container_idx < active_idx) {
 				for (int i = active_idx - 1; i >= container_idx; i--) {
 					struct sway_container *con = children->items[i];
-					distance -= scale * con->width_fraction * workspace->width;
+					distance -= con->width_fraction * workspace->width;
 				}
 			} else {
 				for (int i = active_idx; i < container_idx; ++i) {
 					struct sway_container *con = children->items[i];
-					distance += scale * con->width_fraction * workspace->width;
+					distance += con->width_fraction * workspace->width;
 				}
 			}
 			container->pending.x = active->pending.x + distance;
@@ -879,12 +1094,12 @@ static void position_new_container(struct sway_workspace *workspace,
 			if (container_idx < active_idx) {
 				for (int i = active_idx - 1; i >= container_idx; i--) {
 					struct sway_container *con = children->items[i];
-					distance -= scale * con->height_fraction * workspace->height;
+					distance -= con->height_fraction * workspace->height;
 				}
 			} else {
 				for (int i = active_idx; i < container_idx; ++i) {
 					struct sway_container *con = children->items[i];
-					distance += scale * con->height_fraction * workspace->height;
+					distance += con->height_fraction * workspace->height;
 				}
 			}
 			container->pending.y = active->pending.y + distance;
@@ -953,24 +1168,79 @@ static void set_initial_height_fraction(struct sway_workspace *workspace,
 	}
 }
 
-static void layout_container_add_view(struct sway_container *active, struct sway_container *view,
-			enum sway_container_layout layout, enum sway_layout_insert pos) {
+static double natural_width_fraction(struct sway_workspace *workspace,
+		struct sway_container *con) {
+	if (!con->view) {
+		return 0.5;
+	}
+	double width = view_surface_to_layout(con->view, con->view->natural_width);
+	if (con->pending.border == B_PIXEL || con->pending.border == B_NORMAL) {
+		width += 2 * con->pending.border_thickness;
+	}
+	return fmin((width + 2 * workspace->gaps_inner) / workspace->width, 1.0);
+}
+
+static double natural_height_fraction(struct sway_workspace *workspace,
+		struct sway_container *con) {
+	if (!con->view) {
+		return 0.5;
+	}
+	double height = view_surface_to_layout(con->view, con->view->natural_height);
+	if (con->pending.border == B_PIXEL || con->pending.border == B_NORMAL) {
+		height += 2 * con->pending.border_thickness;
+	}
+	if (con->pending.border == B_NORMAL) {
+		height += container_titlebar_height();
+	}
+	return fmin((height + 2 * workspace->gaps_inner) / workspace->height, 1.0);
+}
+
+// Detach a container from its parent to move it, and returns its parent so it
+// can be reaped later on.
+static struct sway_container *move_detach(struct sway_container *container) {
+	struct sway_container *parent = container->pending.parent;
+	if (layout_container_is_split(parent)) {
+		container->toggle_size.state = TOGGLE_STATE_NONE;
+	}
+	container_detach(container);
+	return parent;
+}
+
+static void split_adopt(struct sway_container *container) {
+	struct sway_container *parent = container->pending.parent;
+	if (layout_container_is_split(parent)) {
+		*(parent->pending.layout == L_HORIZ ? &container->width_fraction :
+			&container->height_fraction) = 0.0;
+		container->toggle_size.state = TOGGLE_STATE_NONE;
+	}
+}
+
+// Insert `view` next to `active` in its parent, or into `active` if it has no
+// parent (a toplevel)
+static void layout_container_add_view(struct sway_container *active,
+		struct sway_container *view, enum sway_layout_insert pos) {
 	struct sway_container *parent = active->pending.parent ? active->pending.parent : active;
 	struct sway_container *ref =
 		parent == active ? container_get_focused_inactive_child(parent) : active;
+	struct sway_workspace *workspace = parent->pending.workspace;
 	container_insert_update_parent_fullscreen_layout(parent, view);
 	int index = layout_insert_compute_index(parent->pending.children, ref, pos);
-	struct sway_workspace *workspace = parent->pending.workspace;
-	if (layout == L_HORIZ) {
+	// In a split, with no fraction, it gets an equal share
+	const bool column = layout_container_is_toplevel(parent);
+	if (parent->pending.layout == L_HORIZ) {
 		set_initial_width_fraction(workspace, view, ref, parent->pending.children,
-			parent->width_fraction);
+			column ? parent->width_fraction : 0.0);
 		view->height_fraction = parent->height_fraction;
 	} else {
 		set_initial_height_fraction(workspace, view, ref, parent->pending.children,
-			parent->height_fraction);
+			column ? parent->height_fraction : 0.0);
 		view->width_fraction = parent->width_fraction;
 	}
 	container_insert_child(parent, view, index);
+	if (!column) {
+		view->toggle_size.state = TOGGLE_STATE_NONE;
+		return;
+	}
 	view->toggle_size = parent->toggle_size;
 	if (ref) {
 		position_new_container(parent->pending.workspace, parent->pending.children,
@@ -1008,47 +1278,67 @@ static struct sway_container *layout_wrap_into_container(struct sway_container *
 	return cont;
 }
 
+// Get the active top level container for workspace
+static struct sway_container *workspace_get_active(struct sway_workspace *workspace) {
+	struct sway_container *active = workspace->current.focused_inactive_child;
+	if (active && !active->node.destroying &&
+			list_find(workspace->tiling, active) >= 0) {
+		return active;
+	}
+	struct sway_seat *seat = input_manager_current_seat();
+	active = seat_get_focus_inactive_tiling(seat, workspace);
+	while (active && active->pending.parent) {
+		active = active->pending.parent;
+	}
+	return active;
+}
+
 static void layout_workspace_add_view(struct sway_workspace *workspace, struct sway_container *active, struct sway_container *view,
 			enum sway_layout_insert pos) {
 	int idx;
 	if (!active) {
 		idx = 0;
 	} else {
-		if (active->pending.parent) {
-			// active is in a container, need to insert at the level of its parent
-			active = active->pending.parent;
-		}
-		idx = layout_insert_compute_index(active->pending.workspace->tiling, active, pos);
+		// active may be inside of a toplevel, insert at the level of the toplevels
+		active = container_toplevel_ancestor(active);
+		idx = layout_insert_compute_index(workspace->tiling, active, pos);
 	}
 	// Create a container and add view
 	enum sway_container_layout layout = layout_get_type(workspace);
 	enum sway_container_layout mode = layout == L_HORIZ ? L_VERT : L_HORIZ;
 	struct sway_container *parent = layout_wrap_into_container(view, mode);
-	float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
+	struct wlr_fbox viewport;
+	layout_workspace_box(workspace, &viewport);
 	// Set the container and view width/height
 	if (view->width_fraction <= 0.0) {
-		const double default_width = layout_get_default_width(workspace);
+		double default_width = layout_get_default_width(workspace);
+		if (default_width == 0.0) {
+			default_width = natural_width_fraction(workspace, view);
+		}
 		if (layout == L_HORIZ) {
 			set_initial_width_fraction(workspace, view, active, workspace->tiling, default_width);
 		} else {
 			view->width_fraction = default_width;
 		}
 		// Start the animation from the center of the workspace
-		view->current.x = workspace->x + 0.5 * workspace->width;
-		view->pending.x = workspace->x + scale * workspace->gaps_inner;
+		view->current.x = viewport.x + 0.5 * viewport.width;
+		view->pending.x = viewport.x + workspace->gaps_inner;
 		parent->current.x = view->current.x;
 		parent->pending.x = view->pending.x;
 	}
 	parent->width_fraction = view->width_fraction;
 	if (view->height_fraction <= 0.0) {
-		const double default_height = layout_get_default_height(workspace);
+		double default_height = layout_get_default_height(workspace);
+		if (default_height == 0.0) {
+			default_height = natural_height_fraction(workspace, view);
+		}
 		if (layout == L_VERT) {
 			set_initial_height_fraction(workspace, view, active, workspace->tiling, default_height);
 		} else {
 			view->height_fraction = default_height;
 		}
-		view->current.y = workspace->y + 0.5 * workspace->height;
-		view->pending.y = workspace->y + scale * workspace->gaps_inner;
+		view->current.y = viewport.y + 0.5 * viewport.height;
+		view->pending.y = viewport.y + workspace->gaps_inner;
 		parent->current.y = view->current.y;
 		parent->pending.y = view->pending.y;
 	}
@@ -1067,66 +1357,60 @@ static void layout_workspace_add_view(struct sway_workspace *workspace, struct s
 void layout_add_view(struct sway_workspace *workspace, struct sway_container *active, struct sway_container *view) {
 	enum sway_layout_insert pos = layout_modifiers_get_insert(workspace);
 	enum sway_container_layout mode = layout_modifiers_get_mode(workspace);
-	if (layout_get_type(workspace) == mode || workspace->tiling->length == 0) {
+	const bool captured = active && layout_container_is_split(active->pending.parent);
+	if (!captured && (layout_get_type(workspace) == mode || workspace->tiling->length == 0)) {
 		layout_workspace_add_view(workspace, active, view, pos);
 	} else {
 		if (!active && workspace->tiling->length > 0) {
 			active = workspace->tiling->items[workspace->tiling->length - 1];
 		}
-		layout_container_add_view(active, view, mode, pos);
+		layout_container_add_view(active, view, pos);
 	}
 }
 
 static void layout_workspace_add_container(struct sway_workspace *workspace, struct sway_container *active, struct sway_container *container,
 			enum sway_layout_insert pos) {
-	int idx;
-	if (!active) {
-		idx = 0;
-	} else if (active->pending.parent) {
-		// active is in a container, need to insert at the level of its parent
-		idx = layout_insert_compute_index(active->pending.workspace->tiling, active->pending.parent, pos);
-	} else {
-		idx = layout_insert_compute_index(active->pending.workspace->tiling, active, pos);
-	}
-	// The container needs to be of the opposite type of the layout type, if not,
-	// flip the container layout
-	if (layout_get_type(workspace) == container->pending.layout) {
-		container->pending.layout = container->pending.layout == L_HORIZ ? L_VERT : L_HORIZ;
+	int idx = 0;
+	if (active) {
+		// active may be in a container, insert at the top level
+		idx = layout_insert_compute_index(workspace->tiling,
+			container_toplevel_ancestor(active), pos);
 	}
 	// Insert the container
 	workspace_insert_tiling_direct(workspace, container, idx);
 }
 
+// Transpose a container moving between workspaces of different layout types
+static void transpose_for_workspace(struct sway_container *container,
+		struct sway_workspace *from, struct sway_workspace *to) {
+	if (from && to && layout_get_type(from) != layout_get_type(to)) {
+		layout_container_transpose(container);
+	}
+}
+
 void layout_move_container_to_workspace(struct sway_container *container, struct sway_workspace *workspace) {
 	struct sway_workspace *old_ws = container->pending.workspace;
 	// Remove container from old_ws, updating the active if any
-	// If we are in layout mode equal to the layout type, we move the whole container,
-	// otherwise, we extract the view container and add it to the other workspace,
-	// inserting it in the active container (if any), or creating a new one
+	// If we are in layout mode equal to the layout type, we move its whole top level,
+	// otherwise, we extract the container and add it to the other workspace,
+	// inserting it next to the active container (if any), or creating a new top level
 	enum sway_container_layout mode = layout_modifiers_get_mode(old_ws);
-	struct sway_container *active = workspace->current.focused_inactive_child;
-	if (layout_get_type(old_ws) == mode) {
-		// Move the whole container
-		struct sway_container *con = container->view ? container->pending.parent : container;
-		int old_idx = list_find(old_ws->tiling, con);
-		list_del(old_ws->tiling, old_idx);
-		node_set_dirty(&old_ws->node);
+	struct sway_container *column = container_toplevel_ancestor(container);
+	if (layout_get_type(old_ws) == mode || column == container) {
+		// Move the whole column
+		container_detach(column);
+		transpose_for_workspace(column, old_ws, workspace);
 		// Find insertion point
 		enum sway_layout_insert pos = layout_modifiers_get_insert(workspace);
-		layout_workspace_add_container(workspace, active, con, pos);
-		node_set_dirty(&con->node);
+		layout_workspace_add_container(workspace, workspace_get_active(workspace),
+			column, pos);
+		node_set_dirty(&column->node);
 	} else {
-		// Move only the view
-		// Extract the view from the parent container
-		struct sway_container *parent = container->pending.parent;
-		list_t *siblings = parent->pending.children;
-		list_del(siblings, list_find(siblings, container));
-		container->pending.parent = NULL;
-		container_detach_update_parent_fullscreen_layout(parent, container);
-		container_update_representation(parent);
-		node_set_dirty(&parent->node);
-		container_reap_empty(parent);
-		layout_add_view(workspace, active, container);
+		// Move only the container, next to the active one of the workspace
+		container_reap_empty(move_detach(container));
+		struct sway_seat *seat = input_manager_current_seat();
+		layout_add_view(workspace, seat_get_focus_inactive_tiling(seat, workspace),
+			container);
 		node_set_dirty(&container->node);
 	}
 	workspace_update_representation(workspace);
@@ -1142,156 +1426,118 @@ enum sway_operation {
 
 static void apply_container_sizes(struct sway_container *container,
 		double new_width, double new_height, enum sway_operation op);
+static void toggle_targets_apply(struct sway_container *container, double width,
+		double height, enum sway_operation op);
+static void toggle_targets_override(struct sway_container *container,
+		double width, double height);
 
 // Dragging
+
+// Move a column to workspace
 static void drag_parent_container_to_workspace(struct sway_container *container, struct sway_workspace *workspace) {
 	if (container->view) {
 		return;
 	}
 	struct sway_workspace *old_workspace = container->pending.workspace;
-	// top level container
-	int old_idx = list_find(old_workspace->tiling, container);
-	if (old_idx >= 0) {
-		// Only if moving a parent container, not if moving a view wrapped into a new container (still not in the tiling list)
-		list_del(old_workspace->tiling, old_idx);
+	if (old_workspace) {
+		container_detach(container);
 	}
-	//node_set_dirty(&old_workspace->node);
-	if (old_workspace != workspace) {
-		container->pending.layout = workspace->layout.type == L_HORIZ ? L_VERT : L_HORIZ;
-		arrange_workspace(old_workspace);
+	if (old_workspace && old_workspace != workspace) {
+		transpose_for_workspace(container, old_workspace, workspace);
+		if (!old_workspace->node.destroying) {
+			arrange_workspace(old_workspace);
+		}
 		struct sway_seat *seat = input_manager_current_seat();
 		seat_set_focus_workspace(seat, workspace);
 	}
 	// Find insertion point
 	enum sway_layout_insert pos = layout_modifiers_get_insert(workspace);
-	struct sway_container *active = workspace->current.focused_inactive_child;
+	struct sway_container *active = workspace_get_active(workspace);
 	layout_workspace_add_container(workspace, active, container, pos);
 }
 
-// This function inserts
-// container into workspace according to the current insertion mode.
-// If the node is a top level container, it relocates it. If the node is a view
-// container, it is first extracted from its parent container (if it has other
-// siblings), and relocated to its own container.
+// This function inserts `container` into `workspace` according to the current
+// insertion mode. Columns move as they are. Other containers leave their
+// parent -unless they are the only child of the column- for a new column.
 void layout_drag_container_to_workspace(struct sway_container *container, struct sway_workspace *workspace) {
-	struct sway_workspace *old_workspace = container->pending.workspace;
-	enum sway_container_layout layout = layout_get_type(old_workspace);
-	enum sway_container_layout mode = layout_modifiers_get_mode(old_workspace);
-	if (mode == layout) {
-		container = container->pending.parent;
+	struct sway_container *column = container_toplevel_ancestor(container);
+	if (column == container) {
 		drag_parent_container_to_workspace(container, workspace);
+	} else if (container->pending.parent == column &&
+			column->pending.children->length == 1) {
+		drag_parent_container_to_workspace(column, workspace);
 	} else {
-		// Extract the view from the parent container if needed
-		struct sway_container *parent = container->pending.parent;
-		list_t *siblings = parent->pending.children;
-		if (siblings->length > 1) {
-			list_del(siblings, list_find(siblings, container));
-			container->pending.parent = NULL;
-			container_update_representation(parent);
-			node_set_dirty(&parent->node);
-			apply_container_sizes(parent, layout_toggle_size_width_fraction(workspace),
+		container_reap_empty(move_detach(container));
+		if (!column->node.destroying) {
+			apply_container_sizes(column, layout_toggle_size_width_fraction(workspace),
 				layout_toggle_size_height_fraction(workspace), OPERATION_UNFOCUS);
-			// Create a new container for extracted child
-			parent = layout_wrap_into_container(container, parent->pending.layout);
 		}
-		node_set_dirty(&parent->node);
-		drag_parent_container_to_workspace(parent, workspace);
+		// Create a new column for the extracted container
+		drag_parent_container_to_workspace(layout_wrap_into_container(container,
+			layout_get_type(workspace) == L_HORIZ ? L_VERT : L_HORIZ), workspace);
 	}
 	apply_container_sizes(container, layout_toggle_size_width_fraction(workspace),
 		layout_toggle_size_height_fraction(workspace), OPERATION_FOCUS);
 	layout_maximize_if_single(workspace);
 }
 
-static void remove_active_parent_container_from_workspace(int idx, struct sway_workspace *workspace) {
-	list_del(workspace->tiling, idx);
-	workspace_update_representation(workspace);
+// Move a top level next to the top level `target`
+static void move_toplevel_relative(struct sway_container *container,
+		struct sway_container *target, bool after) {
+	struct sway_workspace *old_workspace = container->pending.workspace;
+	struct sway_workspace *workspace = target->pending.workspace;
+	container_detach(container);
+	transpose_for_workspace(container, old_workspace, workspace);
+	container_add_sibling(target, container, after);
 	node_set_dirty(&workspace->node);
 }
 
-static void move_container_before(struct sway_container *container, struct sway_container *target,
-		struct sway_workspace *workspace) {
-	struct sway_workspace *old_workspace = container->pending.workspace;
-	int cidx = list_find(old_workspace->tiling, container);
-	int tidx = list_find(workspace->tiling, target);
-	if (cidx < 0 || tidx < 0) {
-		// Shouldn't happen, but just in case
-		return;
-	}
-	if (old_workspace != workspace) {
-		remove_active_parent_container_from_workspace(cidx, old_workspace);
-		container->pending.layout = workspace->layout.type == L_HORIZ ? L_VERT : L_HORIZ;
-		workspace_insert_tiling_direct(workspace, container, tidx);
-		return;
-	}
-	// Move container
-	if (cidx == tidx - 1) {
-		// Correct position
-		return;
-	}
-	if (cidx < tidx) {
-		list_move_to(workspace->tiling, tidx - 1, container);
+static void insert_container(struct sway_container *container,
+		struct sway_container *parent, struct sway_workspace *workspace, int index) {
+	if (parent) {
+		container_insert_child(parent, container, index);
 	} else {
-		list_move_to(workspace->tiling, tidx, container);
+		workspace_insert_tiling_direct(workspace, container, index);
 	}
 }
 
-static void move_container_after(struct sway_container *container, struct sway_container *target,
-		struct sway_workspace *workspace) {
-	struct sway_workspace *old_workspace = container->pending.workspace;
-	int cidx = list_find(old_workspace->tiling, container);
-	int tidx = list_find(workspace->tiling, target);
-	if (cidx < 0 || tidx < 0) {
-		// Shouldn't happen, but just in case
+// Swap containers in possibly different parents of possibly different
+// workspaces. Columns transpose if the workspace layouts differ.
+static void swap_containers(struct sway_container *container, struct sway_container *target) {
+	struct sway_container *cparent = container->pending.parent;
+	struct sway_container *tparent = target->pending.parent;
+	struct sway_workspace *cworkspace = container->pending.workspace;
+	struct sway_workspace *tworkspace = target->pending.workspace;
+	list_t *csiblings = container_get_siblings(container);
+	list_t *tsiblings = container_get_siblings(target);
+	int cidx = list_find(csiblings, container);
+	int tidx = list_find(tsiblings, target);
+	if (csiblings == tsiblings) {
+		list_swap(csiblings, cidx, tidx);
+		if (cparent) {
+			container_update_representation(cparent);
+		} else {
+			workspace_update_representation(cworkspace);
+			node_set_dirty(&cworkspace->node);
+		}
 		return;
 	}
-	if (old_workspace != workspace) {
-		remove_active_parent_container_from_workspace(cidx, old_workspace);
-		container->pending.layout = workspace->layout.type == L_HORIZ ? L_VERT : L_HORIZ;
-		workspace_insert_tiling_direct(workspace, container, tidx + 1);
-		return;
+	move_detach(container);
+	move_detach(target);
+	if (!cparent) {
+		transpose_for_workspace(container, cworkspace, tworkspace);
+		transpose_for_workspace(target, tworkspace, cworkspace);
 	}
-	// Move container
-	if (cidx == tidx + 1) {
-		// Correct position
-		return;
-	}
-	if (cidx < tidx) {
-		list_move_to(workspace->tiling, tidx, container);
-	} else {
-		list_move_to(workspace->tiling, tidx + 1, container);
-	}
+	insert_container(target, cparent, cworkspace, cidx);
+	insert_container(container, tparent, tworkspace, tidx);
+	split_adopt(target);
+	split_adopt(container);
 }
 
-static void swap_containers(struct sway_container *container, struct sway_container *target,
-		struct sway_workspace *workspace) {
-	struct sway_workspace *old_workspace = container->pending.workspace;
-	int cidx = list_find(old_workspace->tiling, container);
-	int tidx = list_find(workspace->tiling, target);
-	if (cidx < 0 || tidx < 0) {
-		// Shouldn't happen, but just in case
-		return;
-	}
-	if (old_workspace != workspace) {
-		remove_active_parent_container_from_workspace(cidx, old_workspace);
-		remove_active_parent_container_from_workspace(tidx, workspace);
-		container->pending.layout = workspace->layout.type == L_HORIZ ? L_VERT : L_HORIZ;
-		target->pending.layout = old_workspace->layout.type == L_HORIZ ? L_VERT : L_HORIZ;
-		workspace_insert_tiling_direct(old_workspace, target, cidx);
-		workspace_insert_tiling_direct(workspace, container, tidx);
-		return;
-	}
-	// Move container
-	if (cidx == tidx) {
-		// Correct position
-		return;
-	}
-	list_swap(workspace->tiling, cidx, tidx);
-}
-
+// Move the children of a top level into the top level target, before or after its
+// active child, and destroy it
 static void insert_children_relative(struct sway_container *container, struct sway_container *target, int offset) {
-	struct sway_workspace *old_workspace = container->pending.workspace;
-	int cidx = list_find(old_workspace->tiling, container);
-	remove_active_parent_container_from_workspace(cidx, old_workspace);
+	container_detach(container);
 	int idx = list_find(target->pending.children, target->current.focused_inactive_child);
 	if (idx >= 0) {
 		offset = offset == 0 ? idx : idx + 1;
@@ -1299,237 +1545,106 @@ static void insert_children_relative(struct sway_container *container, struct sw
 	list_t *children = container->pending.children;
 	while (children->length > 0) {
 		struct sway_container *con = children->items[children->length - 1];
-		container_insert_update_parent_fullscreen_layout(target, con);
-		con->pending.parent = target;
-		con->pending.workspace = target->pending.workspace;
-		list_insert(target->pending.children, offset, con);
 		list_del(children, children->length - 1);
+		con->pending.parent = NULL;
+		container_insert_child(target, con, offset);
 	}
 	container_reap_empty(container);
 	container_update_representation(target);
 	node_set_dirty(&target->node);
 }
 
-static struct sway_container *extract_view(struct sway_container *view) {
-	struct sway_container *parent = view->pending.parent;
-	container_detach(view);
-	if (parent) {
-		container_reap_empty(parent);
-	}
-	return view;
-}
-
-// Extract view container from parent and insert into target's parent, before target,
-// possibly removing container's parent if empty
-static void insert_view_before(struct sway_container *container, struct sway_container *target) {
-	container = extract_view(container);
-	container->pending.workspace = target->pending.workspace;
-	struct sway_container *parent = target->pending.parent;
-	container_insert_update_parent_fullscreen_layout(parent, container);
-	int tidx = list_find(parent->pending.children, target);
-	list_insert(parent->pending.children, tidx, container);
-	container->pending.parent = parent;
-	container_update_representation(parent);
-	node_set_dirty(&parent->node);
-}
-
-// Extract view container from parent and insert into target's parent, after target,
-// possibly removing container's parent if empty
-static void insert_view_after(struct sway_container *container, struct sway_container *target) {
-	container = extract_view(container);
-	container->pending.workspace = target->pending.workspace;
-	struct sway_container *parent = target->pending.parent;
-	container_insert_update_parent_fullscreen_layout(parent, container);
-	int tidx = list_find(parent->pending.children, target);
-	list_insert(parent->pending.children, tidx + 1, container);
-	container->pending.parent = parent;
-	container_update_representation(parent);
-	node_set_dirty(&parent->node);
-}
-
-static void extract_view_and_insert_before(struct sway_container *container,
-			struct sway_container *reference, struct sway_workspace *workspace) {
-	container = extract_view(container);
-	container->pending.workspace = workspace;
-	container = layout_wrap_into_container(container, layout_get_type(workspace) == L_HORIZ ? L_VERT : L_HORIZ);
-	int idx = list_find(workspace->tiling, reference);
-	list_insert(workspace->tiling, idx, container);
-	node_set_dirty(&container->node);
-}
-
-static void extract_view_and_insert_after(struct sway_container *container,
-			struct sway_container *reference, struct sway_workspace *workspace) {
-	container = extract_view(container);
-	container->pending.workspace = workspace;
-	container = layout_wrap_into_container(container, layout_get_type(workspace) == L_HORIZ ? L_VERT : L_HORIZ);
-	int idx = list_find(workspace->tiling, reference);
-	list_insert(workspace->tiling, idx + 1, container);
-	node_set_dirty(&container->node);
-}
-
-// Swap views in possibly different containers of possibly different workspaces
-static void	swap_views(struct sway_container *container, struct sway_container *target) {
-	struct sway_container *cparent = container->pending.parent;
-	struct sway_container *tparent = target->pending.parent;
-	int cidx = list_find(cparent->pending.children, container);
-	int tidx = list_find(tparent->pending.children, target);
-	if (cparent == tparent) {
-		list_swap(cparent->pending.children, cidx, tidx);
-		container_update_representation(cparent);
-		node_set_dirty(&cparent->node);
+// Extract a container from its parent and insert it next to `target`,
+// destroying the parents left empty. Within the same parent, it keeps its share
+// of it
+static void insert_container_relative(struct sway_container *container,
+		struct sway_container *target, bool after) {
+	if (container->pending.parent == target->pending.parent) {
+		container_detach(container);
+		container_add_sibling(target, container, after);
 		return;
 	}
-	struct sway_workspace *cworkspace = container->pending.workspace;
-	struct sway_workspace *tworkspace = target->pending.workspace;
-	list_del(cparent->pending.children, cidx);
-	list_del(tparent->pending.children, tidx);
-	container->pending.parent = NULL;
-	target->pending.parent = NULL;
-	container_detach_update_parent_fullscreen_layout(cparent, container);
-	container_detach_update_parent_fullscreen_layout(tparent, target);
-	container_insert_update_parent_fullscreen_layout(cparent, target);
-	container_insert_update_parent_fullscreen_layout(tparent, container);
-	list_insert(cparent->pending.children, cidx, target);
-	list_insert(tparent->pending.children, tidx, container);
-	container->pending.parent = tparent;
-	target->pending.parent = cparent;
-	target->pending.workspace = cworkspace;
-	container->pending.workspace = tworkspace;
-	container_update_representation(cparent);
-	node_set_dirty(&cparent->node);
-	container_update_representation(tparent);
-	node_set_dirty(&tparent->node);
+	struct sway_container *parent = move_detach(container);
+	container_add_sibling(target, container, after);
+	split_adopt(container);
+	container_reap_empty(parent);
 }
 
-// Move a container into/near target according to edge
-// 1. If container is a top level container, if edge is parallel to layout type,
-// insert every children of container into target, and remove container.
-// 2. If container is a top level container and edge is not parallel to layout
-// type, move container to the new position.
-// 3. If container is a view container:
-// 3.1 if edge is parallel to layout type, extract container from its parent
-// and insert it into target, possibly removing the old parent if empty
-// 3.2 if edge is not parallel, extract container from its parent, create a new
-// parent container and move it to the correct location.
-//
+// Split `target` along `layout` for `container`, which goes before or `after`
+// it, each one with half of the space of target.
+static void split_relative(struct sway_container *container,
+		struct sway_container *target, enum sway_container_layout layout,
+		bool after) {
+	struct sway_container *parent = move_detach(container);
+	container_split(target, layout);
+	container_add_sibling(target, container, after);
+	split_adopt(container);
+	container_reap_empty(parent);
+}
+
+// Extract a container from its parent for a new top level next to `column`
+static void move_to_new_column(struct sway_container *container,
+		struct sway_container *column, bool after) {
+	struct sway_container *old_parent = move_detach(container);
+	container = layout_wrap_into_container(container, column->pending.layout);
+	container_add_sibling(column, container, after);
+	node_set_dirty(&container->node);
+	container_reap_empty(old_parent);
+}
+
+struct sway_container *layout_drop_sibling(struct sway_container *target,
+		enum wlr_edges edge) {
+	const enum sway_container_layout layout =
+		edge == WLR_EDGE_LEFT || edge == WLR_EDGE_RIGHT ? L_HORIZ : L_VERT;
+	while (target->pending.parent && target->pending.parent->pending.layout != layout) {
+		target = target->pending.parent;
+	}
+	return target;
+}
+
+// Move a container into/near target according to edge and split
 void layout_drag_container_to_container(struct sway_container *container, struct sway_container *target,
-		struct sway_workspace *workspace, enum wlr_edges edge) {
+		struct sway_workspace *workspace, enum wlr_edges edge, bool split) {
 	struct sway_workspace *old_workspace = container->pending.workspace;
-	bool move_parent = layout_get_type(old_workspace) == layout_modifiers_get_mode(old_workspace);
-	enum sway_container_layout layout = layout_get_type(workspace);
-	if (move_parent) {
-		// Get parent (top level container)
-		container = container->pending.parent;
-		if (target->view) {
-			target = target->pending.parent;
-		}
+	const bool horizontal = layout_get_type(workspace) == L_HORIZ;
+	const bool along = horizontal ?
+		edge == WLR_EDGE_TOP || edge == WLR_EDGE_BOTTOM :
+		edge == WLR_EDGE_LEFT || edge == WLR_EDGE_RIGHT;
+	const bool after = edge == WLR_EDGE_BOTTOM || edge == WLR_EDGE_RIGHT;
+	if (!container->pending.parent) {
+		target = container_toplevel_ancestor(target);
 		if (container == target) {
 			return;
 		}
-		if (layout == L_HORIZ) {
-			switch (edge) {
-			case WLR_EDGE_TOP:
-				// Parallel
-				insert_children_relative(container, target, 0);
-				break;
-			case WLR_EDGE_BOTTOM:
-				// Parallel
-				insert_children_relative(container, target, target->pending.children->length);
-				break;
-			case WLR_EDGE_LEFT:
-				// Move container
-				move_container_before(container, target, workspace);
-				break;
-			case WLR_EDGE_RIGHT:
-				// Move container
-				move_container_after(container, target, workspace);
-				break;
-			case WLR_EDGE_NONE:
-				// Swap containers
-				swap_containers(container, target, workspace);
-				break;
-			}
+		if (edge == WLR_EDGE_NONE) {
+			swap_containers(container, target);
+		} else if (along) {
+			insert_children_relative(container, target,
+				after ? target->pending.children->length : 0);
 		} else {
-			switch (edge) {
-			case WLR_EDGE_TOP:
-				// Move container
-				move_container_before(container, target, workspace);
-				break;
-			case WLR_EDGE_BOTTOM:
-				// Move container
-				move_container_after(container, target, workspace);
-				break;
-			case WLR_EDGE_LEFT:
-				// Parallel
-				insert_children_relative(container, target, 0);
-				break;
-			case WLR_EDGE_RIGHT:
-				// Parallel
-				insert_children_relative(container, target, target->pending.children->length);
-				break;
-			case WLR_EDGE_NONE:
-				// Swap containers
-				swap_containers(container, target, workspace);
-				break;
-			}
+			move_toplevel_relative(container, target, after);
 		}
 	} else {
-		if (container == target) {
+		if (container == target || !target->view ||
+				container_has_ancestor(target, container)) {
 			return;
 		}
-		// Check if parent can be a top level container...???
-		if (layout == L_HORIZ) {
-			switch (edge) {
-			case WLR_EDGE_TOP:
-				// Parallel
-				insert_view_before(container, target);
-				break;
-			case WLR_EDGE_BOTTOM:
-				// Parallel
-				insert_view_after(container, target);
-				break;
-			case WLR_EDGE_LEFT:
-				// Move container
-				extract_view_and_insert_before(container, target->pending.parent, workspace);
-				break;
-			case WLR_EDGE_RIGHT:
-				// Move container
-				extract_view_and_insert_after(container, target->pending.parent, workspace);
-				break;
-			case WLR_EDGE_NONE:
-				// Swap views
-				swap_views(container, target);
-				break;
-			}
+		struct sway_container *sibling = layout_drop_sibling(target, edge);
+		if (edge == WLR_EDGE_NONE) {
+			swap_containers(container, target);
+		} else if (split) {
+			split_relative(container, target, edge == WLR_EDGE_LEFT ||
+				edge == WLR_EDGE_RIGHT ? L_HORIZ : L_VERT, after);
+		} else if (layout_container_is_toplevel(sibling)) {
+			move_to_new_column(container, sibling, after);
 		} else {
-			switch (edge) {
-			case WLR_EDGE_TOP:
-				// Move container
-				extract_view_and_insert_before(container, target->pending.parent, workspace);
-				break;
-			case WLR_EDGE_BOTTOM:
-				// Move container
-				extract_view_and_insert_after(container, target->pending.parent, workspace);
-				break;
-			case WLR_EDGE_LEFT:
-				// Parallel
-				insert_view_before(container, target);
-				break;
-			case WLR_EDGE_RIGHT:
-				// Parallel
-				insert_view_after(container, target);
-				break;
-			case WLR_EDGE_NONE:
-				// Swap views
-				swap_views(container, target);
-				break;
-			}
+			insert_container_relative(container, sibling, after);
 		}
 	}
 	arrange_workspace(workspace);
 	workspace_update_representation(workspace);
 	node_set_dirty(&workspace->node);
-	if (old_workspace && old_workspace != workspace) {
+	if (old_workspace && old_workspace != workspace && !old_workspace->node.destroying) {
 		arrange_workspace(old_workspace);
 		workspace_update_representation(old_workspace);
 		node_set_dirty(&old_workspace->node);
@@ -1602,9 +1717,52 @@ static bool layout_move_container_nomode(struct sway_container *container, enum 
 		return false;
 	}
 
-	struct sway_container *parent = container->pending.parent;
-	enum sway_container_layout parent_layout = container_parent_layout(container);
 	struct sway_workspace *workspace = container->pending.workspace;
+	struct sway_container *column = container_toplevel_ancestor(container);
+	if (column == container) {
+		return false;
+	}
+
+	// Inside splits: move along the closest one laid out in `dir`, escaping the
+	// others, and those where it is already at the edge
+	struct sway_container *child = container;
+	struct sway_container *parent = container->pending.parent;
+	for (; parent != column; child = parent, parent = parent->pending.parent) {
+		if (need_to_detach(parent->pending.layout, dir)) {
+			continue;
+		}
+		if (child != container) {
+			break;
+		}
+		list_t *siblings = parent->pending.children;
+		int index = layout_direction_compute_index(siblings, container, dir, false);
+		if (index >= 0 && index < siblings->length && siblings->items[index] != container) {
+			list_move_to(siblings, index, container);
+			node_set_dirty(&parent->node);
+			return true;
+		}
+	}
+	if (child != container) {
+		// Out of its splits, next to the one it leaves
+		const bool after = dir == DIR_RIGHT || dir == DIR_DOWN || dir == DIR_END;
+		struct sway_container *old_parent = move_detach(container);
+		container_insert_child(parent, container,
+			list_find(parent->pending.children, child) + after);
+		split_adopt(container);
+		container_reap_empty(old_parent);
+		if (parent != column || !need_to_detach(column->pending.layout, dir)) {
+			if (parent == column) {
+				apply_container_sizes(container, layout_toggle_size_width_fraction(workspace),
+					layout_toggle_size_height_fraction(workspace), OPERATION_FOCUS);
+			}
+			node_set_dirty(&parent->node);
+			return true;
+		}
+		// Across the column: it continues as a child of the column
+	}
+
+	parent = column;
+	enum sway_container_layout parent_layout = parent->pending.layout;
 
 	if (parent->pending.children->length > 1) {
 		// If container has siblings, detach and insert at the top level using dir.
@@ -1643,14 +1801,10 @@ static bool layout_move_container_nomode(struct sway_container *container, enum 
 		if (new_parent == parent) {
 			return false;
 		}
-		int index = list_find(workspace->tiling, parent);
 		if (dir == DIR_BEGIN || dir == DIR_END) {
-			list_swap(workspace->tiling, neighbor_index, index);
+			list_swap(workspace->tiling, neighbor_index, list_find(workspace->tiling, parent));
 		} else {
-			list_del(workspace->tiling, index);
-			// Remove container from old parent
-			list_del(parent->pending.children, 0);
-			container->pending.parent = NULL;
+			container_detach(container);
 			// Insert container into neighbor
 			enum sway_layout_insert pos = layout_modifiers_get_insert(workspace);
 			struct sway_container *active = new_parent->current.focused_inactive_child;
@@ -1667,7 +1821,8 @@ static bool layout_move_container_nomode(struct sway_container *container, enum 
 	return true;
 }
 
-static bool layout_move_container_mode(struct sway_container *container, enum sway_layout_direction dir) {
+// Moves to the beginning or end of the parent laid out like the mode
+static bool move_container_to_end(struct sway_container *container, enum sway_layout_direction dir) {
 	// Look for a suitable ancestor of the container to move within
 	struct sway_container *current = container;
 
@@ -1677,46 +1832,26 @@ static bool layout_move_container_mode(struct sway_container *container, enum sw
 			return false;
 		}
 
-		bool can_move = false;
-		int desired;
 		int idx = container_sibling_index(current);
 		enum sway_container_layout parent_layout = current->pending.parent ?
 			container_parent_layout(current) : layout_get_type(current->pending.workspace);
 		list_t *siblings = container_get_siblings(current);
 
-		if (dir == DIR_LEFT || dir == DIR_RIGHT) {
-			if (parent_layout == L_HORIZ) {
-				can_move = true;
-				desired = idx + (dir == DIR_LEFT ? -1 : 1);
+		// We move the container within this container if the layout mode is the
+		// same as the container's
+		struct sway_workspace *workspace = config->handler_context.workspace;
+		enum sway_container_layout mode = layout_modifiers_get_mode(workspace);
+		if (mode == parent_layout && siblings->length > 1) {
+			int desired = dir == DIR_BEGIN ? 0 : siblings->length - 1;
+			list_del(siblings, idx);
+			list_insert(siblings, desired, current);
+			if (current->pending.parent) {
+				node_set_dirty(&current->pending.parent->node);
+				node_set_dirty(&current->node);
+			} else {
+				node_set_dirty(&current->pending.workspace->node);
 			}
-		} else if (dir == DIR_UP || dir == DIR_DOWN) {
-			if (parent_layout == L_VERT) {
-				can_move = true;
-				desired = idx + (dir == DIR_UP ? -1 : 1);
-			}
-		} else if (dir == DIR_BEGIN || dir == DIR_END) {
-			// We move the container within this container if the layout mode is the
-			// same as the container's
-			struct sway_workspace *workspace = config->handler_context.workspace;
-			enum sway_container_layout mode = layout_modifiers_get_mode(workspace);
-			if (mode == parent_layout) {
-				can_move = true;
-				desired = dir == DIR_BEGIN ? 0 : siblings->length - 1;
-			}
-		}
-		
-		if (can_move && siblings->length > 1) {
-			if (desired >= 0 && desired < siblings->length) {
-				list_del(siblings, idx);
-				list_insert(siblings, desired, current);
-				if (current->pending.parent) {
-					node_set_dirty(&current->pending.parent->node);
-					node_set_dirty(&current->node);
-				} else {
-					node_set_dirty(&current->pending.workspace->node);
-				}
-				return true;
-			}
+			return true;
 		}
 
 		current = current->pending.parent;
@@ -1725,12 +1860,163 @@ static bool layout_move_container_mode(struct sway_container *container, enum sw
 	return false;
 }
 
-bool layout_move_container(struct sway_container *container, enum sway_layout_direction dir, bool nomode) {
-	if (nomode) {
-		return layout_move_container_nomode(container, dir);
-	} else {
-		return layout_move_container_mode(container, dir);
+static bool container_alone_in(struct sway_container *container,
+		struct sway_container *ancestor) {
+	for (struct sway_container *con = container; con != ancestor;
+			con = con->pending.parent) {
+		if (con->pending.parent->pending.children->length > 1) {
+			return false;
+		}
 	}
+	return true;
+}
+
+// Move `container` to `index` of `parent`, reaping the parents it leaves
+// empty. It keeps its size, but in a split it gets an equal share of it, and
+// in a top level, the size of the top level across it
+static void move_to(struct sway_container *container, struct sway_container *parent,
+		int index) {
+	struct sway_container *old_parent = move_detach(container);
+	container_insert_child(parent, container, index);
+	split_adopt(container);
+	if (layout_container_is_toplevel(parent)) {
+		if (parent->pending.layout == L_VERT) {
+			container->width_fraction = parent->width_fraction;
+		} else {
+			container->height_fraction = parent->height_fraction;
+		}
+	}
+	container_reap_empty(old_parent);
+}
+
+// Move `container` into its neighbor `destination` in the direction `dir`, like
+// sway. It swaps places with a sibling window, joins any other window as its
+// sibling (on the side it comes from), and goes into a container at its near
+// end if it is laid out along `dir`, or next to its active child otherwise
+static void move_into(struct sway_container *container,
+		struct sway_container *destination, enum sway_layout_direction dir) {
+	const bool forward = dir == DIR_RIGHT || dir == DIR_DOWN;
+	if (destination->view) {
+		if (destination->pending.parent == container->pending.parent) {
+			swap_containers(container, destination);
+		} else {
+			move_to(container, destination->pending.parent,
+				container_sibling_index(destination) + (forward ? 0 : 1));
+		}
+		return;
+	}
+	if (!need_to_detach(destination->pending.layout, dir)) {
+		move_to(container, destination,
+			forward ? 0 : destination->pending.children->length);
+		return;
+	}
+	struct sway_seat *seat = input_manager_current_seat();
+	struct sway_node *active = seat_get_active_tiling_child(seat, &destination->node);
+	if (!active || active->type != N_CONTAINER || active == &destination->node) {
+		move_to(container, destination, destination->pending.children->length);
+		return;
+	}
+	move_into(container, active->sway_container, dir);
+}
+
+// A container moves like in sway; into its neighbor in that direction (see
+// move_into()), or the neighbor of the first ancestor that has one, or next to
+// that ancestor. The top level is the limit. When a child container leaves its
+// parent top level, it becomes a new top level, or if it is already one, moves
+// in `dir`, swapping places with the one at that location
+static bool move_in_direction(struct sway_container *container,
+		enum sway_layout_direction dir) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	const bool forward = dir == DIR_RIGHT || dir == DIR_DOWN;
+	for (struct sway_container *current = container; ; current = current->pending.parent) {
+		if (current->pending.fullscreen_mode || container_is_floating(current)) {
+			return false;
+		}
+		struct sway_container *parent = current->pending.parent;
+		list_t *siblings = container_get_siblings(current);
+		const int index = list_find(siblings, current);
+		const int desired = index + (forward ? 1 : -1);
+		const bool along = !need_to_detach(parent ? parent->pending.layout :
+			layout_get_type(workspace), dir);
+		struct sway_container *target = along && desired >= 0 &&
+			desired < siblings->length ? siblings->items[desired] : NULL;
+		if (!parent) {
+			// `current` is the top level
+			if ((container->view && container->pending.parent == current) ||
+					container_alone_in(container, current)) {
+				if (!target) {
+					return false;
+				}
+				swap_containers(current, target);
+			} else if (!along) {
+				return false;
+			} else {
+				move_to_new_column(container, current, forward);
+			}
+		} else if (!along || (current == container && !target)) {
+			continue;
+		} else if (target) {
+			move_into(container, target, dir);
+		} else {
+			// Out of the ancestor at the edge of its parent, next to it
+			move_to(container, parent, index + forward);
+		}
+		return true;
+	}
+}
+
+static bool layout_move_container_mode(struct sway_container *container, enum sway_layout_direction dir) {
+	if (dir == DIR_BEGIN || dir == DIR_END) {
+		return move_container_to_end(container, dir);
+	}
+	struct sway_workspace *workspace = container->pending.workspace;
+	const bool moved = move_in_direction(container, dir);
+	if (moved) {
+		struct sway_seat *seat = input_manager_current_seat();
+		struct sway_container *focus = seat_get_focused_container(seat);
+		if (focus && focus->pending.workspace == workspace) {
+			container_raise_focus_chain(seat, focus, NULL);
+		}
+		layout_maximize_if_single(workspace);
+	}
+	return moved;
+}
+
+static double container_axis_fraction(struct sway_container *container,
+		enum sway_layout_axis axis);
+static void container_set_axis_fraction(struct sway_container *container,
+		enum sway_layout_axis axis, double fraction);
+static enum sway_layout_axis container_axis(struct sway_container *container);
+
+bool layout_move_container(struct sway_container *container, enum sway_layout_direction dir, bool nomode) {
+	struct sway_container *child = layout_container_get_toplevel_child(container);
+	struct sway_container *column = child ? child->pending.parent : NULL;
+	const enum sway_layout_axis axis = child ? container_axis(column) : AXIS_VERTICAL;
+	const double child_size = child ? container_axis_fraction(child, axis) : 0.0;
+	const double size = child ? container_axis_fraction(container, axis) : 0.0;
+
+	const bool moved = nomode ? layout_move_container_nomode(container, dir) :
+		layout_move_container_mode(container, dir);
+
+	if (moved && child && !column->node.destroying &&
+			container_toplevel_ancestor(container) == column) {
+		struct sway_container *new_child = layout_container_get_toplevel_child(container);
+		if (child != container && new_child == container) {
+			const double taken = child->node.destroying ? child_size :
+				size < 0.999 * child_size ? size : 0.5 * child_size;
+			if (!child->node.destroying) {
+				container_set_axis_fraction(child, axis, child_size - taken);
+			}
+			container_set_axis_fraction(container, axis, taken);
+		} else if (child == container && new_child && new_child != container) {
+			const double new_size = container_axis_fraction(new_child, axis);
+			if (new_size < 1.0) {
+				container_set_axis_fraction(new_child, axis,
+					fmin(1.0, new_size + child_size));
+			}
+		}
+	}
+	return moved;
 }
 
 static void switch_workspace(struct sway_workspace *workspace) {
@@ -1744,293 +2030,25 @@ static void switch_workspace(struct sway_workspace *workspace) {
 	seat_consider_warp_to_focus(seat);
 }
 
-static bool filter_workspace_disable(struct sway_workspace *workspace, void *data) {
-	return false;
-}
-
-static bool workspace_is_active(struct sway_workspace *workspace) {
-	struct sway_output *output = workspace->output;
-	if (!output || !output->wlr_output->enabled) {
-		return false;
-	}
-	if (workspace->virtual_output) {
-		return virtual_output_is_visible(workspace->virtual_output) &&
-			virtual_output_get_active_workspace(workspace->virtual_output) == workspace;
-	}
-	return output->current.active_workspace == workspace;
-}
-
-static bool filter_workspace_active_disable(struct sway_workspace *workspace, void *data) {
-	return !workspace_is_active(workspace);
-}
-
-static bool filter_workspace_active_enable(struct sway_workspace *workspace, void *data) {
-	return workspace_is_active(workspace);
-}
-
-static bool filter_container_and_children(sway_root_container_filter_func_t container_filter,
-		struct sway_workspace *workspace, struct sway_container *container, void *data) {
-	if (container->pending.children) {
-		for (int i = 0; i < container->pending.children->length; ++i) {
-			struct sway_container *con = container->pending.children->items[i];
-			if (filter_container_and_children(container_filter, workspace, con, data)) {
-				return true;
-			}
-		}
-	} else if (container->view) {
-		return container_filter(workspace, container, data);
-	}
-	return false;
-}
-
-static bool container_is_focused_child(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	struct sway_container *focused = data;
-	return container == focused || container->pending.parent == focused;
-}
-
-static bool container_is_focused(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	struct sway_seat *seat = input_manager_current_seat();
-	struct sway_node *focused_node = seat_get_focus_inactive(seat, &workspace->node);
-	if (!focused_node || focused_node->type != N_CONTAINER) {
-		return false;
-	}
-	struct sway_container *focused = focused_node->sway_container;
-	// I want to filter all the siblings of the focused container
-	if (focused->pending.parent) {
-		focused = focused->pending.parent;
-	}
-	return filter_container_and_children(container_is_focused_child, workspace, container, focused);
-}
-
-static bool filter_container_enable(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	return container_is_focused(workspace, container, data);
-}
-
-static bool filter_container_active_enable(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	bool active = workspace_is_active(workspace);
-	if (active) {
-		return filter_container_enable(workspace, container, data);
-	}
-	return false;
-}
-
-static bool filter_container_active_only_enable(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	bool active = workspace_is_active(workspace);
-	if (active) {
-		return filter_container_enable(workspace, container, data);
-	}
-	return true;
-}
-
-static bool filter_trailmarks_enable_child(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	return layout_trails_trailmarked(container->view);
-}
-
-static bool filter_trailmarks_enable(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	return filter_container_and_children(filter_trailmarks_enable_child, workspace, container, NULL);
-}
-
-static bool filter_trailmarks_active_enable(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	bool active = workspace_is_active(workspace);
-	if (active) {
-		return filter_container_and_children(filter_trailmarks_enable_child, workspace, container, NULL);
-	}
-	return true;
-}
-
-struct workspace_visibility_data {
-	double scale;
-	double minx, miny, maxx, maxy;
-};
-
-static bool filter_container_visible_child(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	struct workspace_visibility_data *visibility = data;
-	if (container->pending.x < visibility->minx ||
-		container->pending.x + container->pending.width * visibility->scale > visibility->maxx ||
-		container->pending.y < visibility->miny ||
-		container->pending.y + container->pending.height * visibility->scale > visibility->maxy) {
-		return false;
-	}
-	return true;
-}
-
-static bool filter_container_visible(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	struct workspace_visibility_data visibility;
-	visibility.scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	struct sway_output *output = workspace->output;
-	struct wlr_box *area = workspace_get_output_area(workspace);
-	if (output && area) {
-		visibility.minx = area->x;
-		visibility.miny = area->y;
-		visibility.maxx = area->x + area->width;
-		visibility.maxy = area->y + area->height;
-	} else if (!output) {
-		struct wlr_box *usable = workspace_get_output_usable_area(workspace);
-		if (usable) {
-			visibility.minx = usable->x;
-			visibility.miny = usable->y;
-			visibility.maxx = usable->x + usable->width;
-			visibility.maxy = usable->y + usable->height;
-		} else {
-			visibility.minx = workspace->x;
-			visibility.miny = workspace->y;
-			visibility.maxx = workspace->x + workspace->width;
-			visibility.maxy = workspace->y + workspace->height;
-		}
-	} else {
-		visibility.minx = output->lx;
-		visibility.miny = output->ly;
-		visibility.maxx = output->lx + output->width;
-		visibility.maxy = output->ly + output->height;
-	}
-	return filter_container_and_children(filter_container_visible_child, workspace, container, &visibility);
-}
-
-static bool filter_container_active_visible(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	bool active = workspace_is_active(workspace);
-	if (active) {
-		return filter_container_visible(workspace, container, data);
-	}
-	return true;
-}
-
-static bool filter_container_criteria_child(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	struct criteria *criteria = data;
-	return criteria_matches_view(criteria, container->view);
-}
-
-static bool filter_container_criteria(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	return filter_container_and_children(filter_container_criteria_child, workspace, container, data);
-}
-
-static bool filter_scratchpad_enable_child(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	return container->scratchpad;
-}
-
-static bool filter_scratchpad_enable(struct sway_workspace *workspace,
-		struct sway_container *container, void *data) {
-	return filter_container_and_children(filter_scratchpad_enable_child, workspace, container, NULL);
-}
-
-
-static bool filter_workspace_active_or_overview_enable(struct sway_workspace *workspace, void *data) {
-	return workspace_is_active(workspace) || layout_overview_workspaces_enabled();
-}
-
 static void filter_configure(struct sway_root_filters *filters,
 		enum sway_layout_filter filter, enum sway_layout_filter_apply apply) {
-	switch (filter) {
-	case LAYOUT_FILTER_ALL:
-		break;
-	case LAYOUT_FILTER_TILING:
-		switch (apply) {
-		case LAYOUT_FILTER_APPLY_ACTIVE:
-			filters->workspace_filter = filter_workspace_active_enable;
-			filters->workspace_floating_filter = filter_workspace_disable;
-			break;
-		case LAYOUT_FILTER_APPLY_ALL:
-			filters->workspace_filter = filter_workspace_active_or_overview_enable;
-			filters->workspace_floating_filter = filter_workspace_disable;
-			break;
-		case LAYOUT_FILTER_APPLY_ACTIVE_ONLY:
-			filters->workspace_floating_filter = filter_workspace_active_disable;
-			break;
-		}
-		break;
-	case LAYOUT_FILTER_FLOATING:
-		switch (apply) {
-		case LAYOUT_FILTER_APPLY_ACTIVE:
-			filters->workspace_filter = filter_workspace_active_enable;
-			filters->workspace_tiling_filter = filter_workspace_disable;
-			break;
-		case LAYOUT_FILTER_APPLY_ALL:
-			filters->workspace_filter = filter_workspace_active_or_overview_enable;
-			filters->workspace_tiling_filter = filter_workspace_disable;
-			break;
-		case LAYOUT_FILTER_APPLY_ACTIVE_ONLY:
-			filters->workspace_tiling_filter = filter_workspace_active_disable;
-			break;
-		}
-		break;
-	case LAYOUT_FILTER_CONTAINER: {
-		switch (apply) {
-		case LAYOUT_FILTER_APPLY_ACTIVE:
-			filters->container_filter = filter_container_active_enable;
-			break;
-		case LAYOUT_FILTER_APPLY_ALL:
-			filters->container_filter = filter_container_enable;
-			break;
-		case LAYOUT_FILTER_APPLY_ACTIVE_ONLY:
-			filters->container_filter = filter_container_active_only_enable;
-			break;
-		}
-		break;
-	}
-	case LAYOUT_FILTER_TRAILMARK:
-		switch (apply) {
-		case LAYOUT_FILTER_APPLY_ACTIVE:
-			filters->workspace_filter = filter_workspace_active_enable;
-			filters->container_filter = filter_trailmarks_active_enable;
-			break;
-		case LAYOUT_FILTER_APPLY_ALL:
-			filters->container_filter = filter_trailmarks_enable;
-			break;
-		case LAYOUT_FILTER_APPLY_ACTIVE_ONLY:
-			filters->container_filter = filter_trailmarks_active_enable;
-			break;
-		}
-		break;
-	case LAYOUT_FILTER_VISIBLE:
-		switch (apply) {
-		case LAYOUT_FILTER_APPLY_ACTIVE:
-			filters->workspace_filter = filter_workspace_active_enable;
-			filters->container_filter = filter_container_active_visible;
-			break;
-		case LAYOUT_FILTER_APPLY_ALL:
-			filters->container_filter = filter_container_visible;
-			break;
-		case LAYOUT_FILTER_APPLY_ACTIVE_ONLY:
-			filters->container_filter = filter_container_active_visible;
-			break;
-		}
-		break;
-	case LAYOUT_FILTER_SCRATCHPAD:
-		filters->workspace_filter = filter_workspace_active_enable;
-		filters->workspace_tiling_filter = filter_workspace_disable;
-		filters->container_filter = filter_scratchpad_enable;
-		break;
-	}
+	filters->filter = filter;
+	filters->apply = apply;
 	node_set_dirty(&root->node);
-}
-
-static void set_dirty(struct sway_container *container, void *data) {
-	node_set_dirty(&container->node);
 }
 
 void layout_filter_reset() {
 	root_filters_reset(root);
-	root_for_each_container(set_dirty, NULL);
+	node_set_dirty(&root->node);
+	filter_apply();
 }
 
 void layout_filter(enum sway_layout_filter filter, enum sway_layout_filter_apply apply) {
-	layout_filter_reset();
+	root_filters_reset(root);
 	struct sway_root_filters *filters = root_filters_create(root);
 	filters->reset = true;
 	filter_configure(filters, filter, apply);
+	filter_apply();
 }
 
 void layout_container_jump_decoration_apply_scale(struct sway_container *con) {
@@ -2192,7 +2210,7 @@ static void organize_container_compute_overlapping_bounds(struct sway_container 
 	if (overlap->pending.children) {
 		for (int i = 0; i < overlap->pending.children->length; ++i) {
 			struct sway_container *con = overlap->pending.children->items[i];
-			if (!root->filters->container_filter(con->pending.workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			organize_container_compute_overlapping_bounds(container, con,
@@ -2217,29 +2235,24 @@ static void organize_container_compute_overlapping_bounds(struct sway_container 
 }
 
 static void organize_compute_overlapping_bounds(struct sway_workspace *workspace,
-		bool tiling_enabled, bool floating_enabled,
 		struct sway_container *container, double *minx, double *maxx,
 		double *miny, double *maxy) {
 	*minx = DBL_MAX; *maxx = -DBL_MAX; *miny = DBL_MAX; *maxy = -DBL_MAX;
-	if (floating_enabled) {
-		for (int i = 0; i < workspace->floating->length; ++i) {
-			struct sway_container *con = workspace->floating->items[i];
-			if (!root->filters->container_filter(con->pending.workspace, con, root->filters->container_filter_data)) {
-				continue;
-			}
-			organize_container_compute_overlapping_bounds(container, con,
-				minx, maxx, miny, maxy);
+	for (int i = 0; i < workspace->floating->length; ++i) {
+		struct sway_container *con = workspace->floating->items[i];
+		if (con->pending.filtered) {
+			continue;
 		}
+		organize_container_compute_overlapping_bounds(container, con,
+			minx, maxx, miny, maxy);
 	}
-	if (tiling_enabled) {
-		for (int j = 0; j < workspace->tiling->length; ++j) {
-			struct sway_container *con = workspace->tiling->items[j];
-			if (!root->filters->container_filter(con->pending.workspace, con, root->filters->container_filter_data)) {
-				continue;
-			}
-			organize_container_compute_overlapping_bounds(container, con,
-				minx, maxx, miny, maxy);
+	for (int j = 0; j < workspace->tiling->length; ++j) {
+		struct sway_container *con = workspace->tiling->items[j];
+		if (con->pending.filtered) {
+			continue;
 		}
+		organize_container_compute_overlapping_bounds(container, con,
+			minx, maxx, miny, maxy);
 	}
 }
 
@@ -2249,7 +2262,7 @@ static int overlapping_containers(struct sway_container *container,
 	if (tiled->pending.children) {
 		for (int i = 0; i < tiled->pending.children->length; ++i) {
 			struct sway_container *con = tiled->pending.children->items[i];
-			if (!root->filters->container_filter(con->pending.workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			over += overlapping_containers(con, container);
@@ -2268,8 +2281,7 @@ static int compare_id(const void *data1, const void *data2) {
 	return con2->node.id - con1->node.id;
 }
 
-static struct sway_container *organize_maximum_overlap(struct sway_workspace *workspace,
-		bool tiling_enabled, bool floating_enabled) {
+static struct sway_container *organize_maximum_overlap(struct sway_workspace *workspace) {
 	struct sway_container *max_con = NULL;
 	// When computing the maximum overlap with a tiling container, I need
 	// to use the children for the bounding box, but don't need to verify
@@ -2285,29 +2297,25 @@ static struct sway_container *organize_maximum_overlap(struct sway_workspace *wo
 	int max_over = 0;
 	for (int i = 0; i < ordered->length; ++i) {
 		struct sway_container *con1 = ordered->items[i];
-		if (!root->filters->container_filter(con1->pending.workspace, con1, root->filters->container_filter_data)) {
+		if (con1->pending.filtered) {
 			continue;
 		}
 		int over = 0;
-		if (floating_enabled) {
-			for (int j = 0; j < workspace->floating->length; ++j) {
-				struct sway_container *con2 = workspace->floating->items[j];
-				if (!root->filters->container_filter(con2->pending.workspace, con2, root->filters->container_filter_data)) {
-					continue;
-				}
-				if (con1 != con2 && containers_overlap(con1, con2)) {
-					++over;
-				}
+		for (int j = 0; j < workspace->floating->length; ++j) {
+			struct sway_container *con2 = workspace->floating->items[j];
+			if (con2->pending.filtered) {
+				continue;
+			}
+			if (con1 != con2 && containers_overlap(con1, con2)) {
+				++over;
 			}
 		}
-		if (tiling_enabled) {
-			for (int j = 0; j < workspace->tiling->length; ++j) {
-				struct sway_container *con2 = workspace->tiling->items[j];
-				if (!root->filters->container_filter(con2->pending.workspace, con2, root->filters->container_filter_data)) {
-					continue;
-				}
-				over += overlapping_containers(con1, con2);
+		for (int j = 0; j < workspace->tiling->length; ++j) {
+			struct sway_container *con2 = workspace->tiling->items[j];
+			if (con2->pending.filtered) {
+				continue;
 			}
+			over += overlapping_containers(con1, con2);
 		}
 		if (over > max_over) {
 			max_over = over;
@@ -2318,17 +2326,15 @@ static struct sway_container *organize_maximum_overlap(struct sway_workspace *wo
 	return max_con;
 }
 
-static void organize_deoverlap(struct sway_workspace *workspace,
-		bool tiling_enabled, bool floating_enabled) {
+static void organize_deoverlap(struct sway_workspace *workspace) {
 	while (true) {
-		struct sway_container *container = organize_maximum_overlap(workspace,
-			tiling_enabled, floating_enabled);
+		struct sway_container *container = organize_maximum_overlap(workspace);
 		if (!container) {
 			break;
 		}
 		double minx, maxx, miny, maxy;
-		organize_compute_overlapping_bounds(workspace, tiling_enabled, floating_enabled,
-			container, &minx, &maxx, &miny, &maxy);
+		organize_compute_overlapping_bounds(workspace, container,
+			&minx, &maxx, &miny, &maxy);
 		const double dx = maxx - container->pending.x;
 		const double dy = maxy - container->pending.y;
 		if (fabs(dx) < fabs(dy)) {
@@ -2356,12 +2362,15 @@ static void organize_arrange_tiled_containers(struct sway_workspace *workspace,
 	if (!children || children->length == 0) {
 		return;
 	}
-	double offset = 0.0;
+	struct sway_container *parent =
+		((struct sway_container *)children->items[0])->pending.parent;
+	double offset = !layout_container_is_split(parent) ? 0.0 :
+		layout == L_VERT ? parent->pending.y : parent->pending.x;
 	if (layout == L_VERT) {
 		double off = offset;
 		for (int i = 0; i < children->length; ++i) {
 			struct sway_container *child = children->items[i];
-			if (!root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
+			if (child->pending.filtered) {
 				continue;
 			}
 			struct sway_container *parent = child->pending.parent;
@@ -2379,7 +2388,7 @@ static void organize_arrange_tiled_containers(struct sway_workspace *workspace,
 		double off = offset;
 		for (int i = 0; i < children->length; ++i) {
 			struct sway_container *child = children->items[i];
-			if (!root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
+			if (child->pending.filtered) {
 				continue;
 			}
 			struct sway_container *parent = child->pending.parent;
@@ -2419,10 +2428,8 @@ static void organize_jump_begin(struct sway_workspace *workspace) {
 }
 
 static void organize_jump_windows(struct sway_workspace *workspace) {
-	bool tiling_enabled = root->filters->workspace_tiling_filter(workspace,
-			root->filters->workspace_tiling_filter_data);
-	bool floating_enabled = root->filters->workspace_floating_filter(workspace,
-			root->filters->workspace_floating_filter_data);
+	bool tiling_enabled = filter_workspace_tiling_enabled(workspace);
+	bool floating_enabled = filter_workspace_floating_enabled(workspace);
 	// Restore positions
 	if (tiling_enabled) {
 		for (int i = 0; i < workspace->tiling->length; ++i) {
@@ -2438,10 +2445,10 @@ static void organize_jump_windows(struct sway_workspace *workspace) {
 			struct sway_container *con = workspace->floating->items[i];
 			organize_restore_positions(con);
 		}
-		organize_deoverlap(workspace, tiling_enabled, floating_enabled);
+		organize_deoverlap(workspace);
 		for (int i = 0; i < workspace->floating->length; ++i) {
 			struct sway_container *con = workspace->floating->items[i];
-			if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, 0.0);
@@ -2452,7 +2459,7 @@ static void organize_jump_windows(struct sway_workspace *workspace) {
 	if (tiling_enabled) {
 		for (int i = 0; i < workspace->tiling->length; ++i) {
 			struct sway_container *con = workspace->tiling->items[i];
-			if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			overview_jump_update_bounding_box(con, &minx, &maxx, &miny, &maxy, workspace->gaps_inner);
@@ -2469,60 +2476,21 @@ static void organize_jump_windows(struct sway_workspace *workspace) {
 	if (tiling_enabled) {
 		for (int i = 0; i < workspace->tiling->length; ++i) {
 			struct sway_container *con = workspace->tiling->items[i];
-			if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			translate_container_and_children(con, dx, dy);
-			arrange_container(con);
 		}
 	}
 	if (floating_enabled) {
 		for (int i = 0; i < workspace->floating->length; ++i) {
 			struct sway_container *con = workspace->floating->items[i];
-			if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+			if (con->pending.filtered) {
 				continue;
 			}
 			translate_container_and_children(con, dx, dy);
 			arrange_container(con);
 		}
-	}
-}
-
-static void fix_coordinates(struct sway_container *con,	double scale,
-		double minx, double miny, double wox, double woy) {
-	con->pending.x = minx + scale * (con->pending.x - wox);
-	con->pending.y = miny + scale * (con->pending.y - woy);
-	if (con->pending.children) {
-		for (int i = 0; i < con->pending.children->length; ++i) {
-			struct sway_container *child = con->pending.children->items[i];
-			fix_coordinates(child, scale, minx, miny, wox, woy);
-		}
-	}
-}
-
-static void organize_jump_windows_apply_scale(struct sway_workspace *workspace) {
-	if (!root->filters->workspace_tiling_filter(workspace, root->filters->workspace_tiling_filter_data)) {
-		return;
-	}
-	const double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	double minx, miny, wox, woy;
-	struct wlr_box box = {0};
-	struct wlr_box *area = workspace_get_output_area(workspace);
-	if (area) {
-		box = *area;
-	} else if (workspace->output) {
-		box.x = workspace->output->lx;
-		box.y = workspace->output->ly;
-		box.width = workspace->output->width;
-		box.height = workspace->output->height;
-	}
-	minx = box.x + 0.5 * (1.0 - scale) * box.width;
-	miny = box.y + 0.5 * (1.0 - scale) * box.height;
-	wox = box.x;
-	woy = box.y;
-	for (int i = 0; i < workspace->tiling->length; ++i) {
-		struct sway_container *con = workspace->tiling->items[i];
-		fix_coordinates(con, scale, minx, miny, wox, woy);
 	}
 }
 
@@ -2552,12 +2520,9 @@ struct jump_data {
 	void (*jump_root_restore)(struct jump_data *data);
 	void (*jump_workspace_prepare)(struct jump_workspace_data *workspace_data);
 	void (*jump_workspace_restore)(struct jump_workspace_data *workspace_data);
-	enum sway_layout_overview overview;
 	// Previous state data
 	bool overview_workspaces;
 	list_t *workspace_data; // struct jump_workspace_data
-	// For jump scratchpad
-	struct sway_workspace *focused_workspace;
 };
 
 static void jump_add_windows(struct sway_container *view, void *data) {
@@ -2574,7 +2539,7 @@ static void jump_generate_labels(struct sway_container *view, void *data) {
 
 static void jump_for_each_container(struct sway_workspace *workspace,
 		struct sway_container *container, void (*f)(struct sway_container *view, void *data), void *data) {
-	if (!root->filters->container_filter(workspace, container, root->filters->container_filter_data)) {
+	if (container->pending.filtered) {
 		return;
 	}
 	if (container->pending.children) {
@@ -2590,8 +2555,7 @@ static void jump_for_each_container(struct sway_workspace *workspace,
 static void jump_for_each_view(void (*f)(struct sway_container *view, void *data), void *data) {
 	for (int i = 0; i < root->outputs->length; ++i) {
 		struct sway_output *output = root->outputs->items[i];
-		if (!output->enabled || !output->wlr_output->enabled ||
-			!root->filters->output_filter(output, root->filters->output_filter_data)) {
+		if (!output->enabled || !output->wlr_output->enabled) {
 			continue;
 		}
 		for (int j = 0; j < output->workspaces->length; ++j) {
@@ -2600,23 +2564,17 @@ static void jump_for_each_view(void (*f)(struct sway_container *view, void *data
 			if (!workspace || workspace->node.destroying) {
 				continue;
 			}
-			bool activated = root->filters->workspace_filter(workspace, root->filters->workspace_filter_data);
+			bool activated = filter_workspace_enabled(workspace);
 			if (!activated) {
 				continue;
 			}
-			bool floating = root->filters->workspace_floating_filter(workspace, root->filters->workspace_floating_filter_data);
-			bool tiling = root->filters->workspace_tiling_filter(workspace, root->filters->workspace_tiling_filter_data);
-			if (floating) {
-				for (int k = 0; k < workspace->floating->length; k++) {
-					struct sway_container *container = workspace->floating->items[k];
-					jump_for_each_container(workspace, container, f, data);
-				}
+			for (int k = 0; k < workspace->floating->length; k++) {
+				struct sway_container *container = workspace->floating->items[k];
+				jump_for_each_container(workspace, container, f, data);
 			}
-			if (tiling) {
-				for (int k = 0; k < workspace->tiling->length; k++) {
-					struct sway_container *container = workspace->tiling->items[k];
-					jump_for_each_container(workspace, container, f, data);
-				}
+			for (int k = 0; k < workspace->tiling->length; k++) {
+				struct sway_container *container = workspace->tiling->items[k];
+				jump_for_each_container(workspace, container, f, data);
 			}
 		}
 	}
@@ -2646,7 +2604,7 @@ static void jump_end(struct sway_container *view, void *data) {
 	view->jump.id = -1;
 }
 
-static void jump_begin_common_cb(struct jump_data *jump_data) {
+static void jump_overview_prepare_cb(struct jump_data *jump_data) {
 	jump_data->workspace_data = create_list();
 	for (int i = 0; i < root->outputs->length; ++i) {
 		struct sway_output *output = root->outputs->items[i];
@@ -2658,7 +2616,7 @@ static void jump_begin_common_cb(struct jump_data *jump_data) {
 			if (!workspace || workspace->node.destroying) {
 				continue;
 			}
-			bool activated = root->filters->workspace_filter(workspace, root->filters->workspace_filter_data);
+			bool activated = filter_workspace_enabled(workspace);
 			if (!activated) {
 				continue;
 			}
@@ -2670,23 +2628,14 @@ static void jump_begin_common_cb(struct jump_data *jump_data) {
 			if (jump_data->jump_workspace_prepare) {
 				jump_data->jump_workspace_prepare(workspace_data);
 			}
-			if (jump_data->overview == OVERVIEW_JUMP) {
-				organize_jump_begin(workspace);
-			}
+			organize_jump_begin(workspace);
 			list_add(jump_data->workspace_data, workspace_data);
-			if (mode != jump_data->overview) {
-				if (mode != OVERVIEW_DISABLED) {
-					layout_overview_set(workspace, OVERVIEW_DISABLED);
-				}
-				layout_overview_set(workspace, jump_data->overview);
+			if (mode != OVERVIEW_JUMP) {
+				layout_overview_set(workspace, OVERVIEW_DISABLED);
+				layout_overview_set(workspace, OVERVIEW_JUMP);
 			}
 		}
 	}
-}
-
-static void jump_overview_prepare_all_cb(struct jump_data *jump_data) {
-	jump_data->overview = OVERVIEW_JUMP;
-	jump_begin_common_cb(jump_data);
 }
 
 static void jump_overview_restore_cb(struct jump_data *jump_data) {
@@ -2700,7 +2649,7 @@ static void jump_overview_restore_cb(struct jump_data *jump_data) {
 			if (!workspace || workspace->node.destroying) {
 				continue;
 			}
-			bool activated = root->filters->workspace_filter(workspace, root->filters->workspace_filter_data);
+			bool activated = filter_workspace_enabled(workspace);
 			if (!activated) {
 				continue;
 			}
@@ -2757,6 +2706,9 @@ static void jump_handle_keyboard_key_end(void *data) {
 	struct sway_seat *seat = input_manager_current_seat();
 	if (focused) {
 		seat_set_focus_container(seat, focused);
+		// If focus did not change, nothing panned the viewport, and infinite
+		// mode needs the focused window fully in view when jump ends.
+		layout_show_container(focused);
 		seat_consider_warp_to_focus(seat);
 	} else {
 		focused = seat_get_focused_container(seat);
@@ -2773,7 +2725,7 @@ static void jump_handle_keyboard_key_end(void *data) {
 	}
 	free(jump_data);
 	lua_execute_jump_end_cbs(focused);
-	animation_set_type(ANIMATION_JUMP);
+	transaction_set_animation(ANIMATION_JUMP);
 	transaction_commit_dirty();
 	override_input(false, NULL, NULL, NULL, NULL);
 }
@@ -2837,7 +2789,6 @@ static bool jump_handle_button(struct sway_seat *seat, uint32_t time_msec,
 
 static void jump(bool overview_workspaces, enum sway_layout_filter filter,
 		struct criteria *criteria,
-		struct sway_workspace *focused_workspace,
 		void (*jump_overview_prepare)(struct jump_data *data),
 		void (*jump_overview_restore)(struct jump_data *data),
 		void (*jump_root_prepare)(struct jump_data *data),
@@ -2852,7 +2803,6 @@ static void jump(bool overview_workspaces, enum sway_layout_filter filter,
 		return;
 	}
 	jump_data->keyboard_key_end = jump_handle_keyboard_key_end;
-	jump_data->focused_workspace = focused_workspace;
 	jump_data->criteria = criteria;
 	jump_data->jump_overview_prepare = jump_overview_prepare;
 	jump_data->jump_overview_restore = jump_overview_restore;
@@ -2876,11 +2826,11 @@ static void jump(bool overview_workspaces, enum sway_layout_filter filter,
 	}
 	jump_data->root_filters = root_filters_create(root);
 	if (criteria) {
-		jump_data->root_filters->container_filter = filter_container_criteria;
-		jump_data->root_filters->container_filter_data = criteria;
+		jump_data->root_filters->criteria = criteria;
 	} else {
 		filter_configure(jump_data->root_filters, filter, overview_workspaces ? LAYOUT_FILTER_APPLY_ALL : LAYOUT_FILTER_APPLY_ACTIVE);
 	}
+	filter_apply();
 	jump_for_each_view(jump_add_windows, jump_data);
 
 	if (jump_data->nwindows == 0) {
@@ -2901,9 +2851,11 @@ static void jump(bool overview_workspaces, enum sway_layout_filter filter,
 
 	if (jump_data->jump_overview_prepare) {
 		jump_data->jump_overview_prepare(jump_data);
+		// Preparing the overview may change the filtered views
+		filter_apply();
 	}
 
-	animation_set_type(ANIMATION_JUMP);
+	transaction_set_animation(ANIMATION_JUMP);
 	jump_data->nkeys = jump_data->nwindows == 1 ? 1 : ceil(log10(jump_data->nwindows) / log10(config->jump_labels_keys->length));
 
 	jump_for_each_view(jump_generate_labels, jump_data);
@@ -2913,37 +2865,37 @@ static void jump(bool overview_workspaces, enum sway_layout_filter filter,
 
 void layout_jump() {
 	bool all = layout_overview_workspaces_enabled();
-	jump(all, LAYOUT_FILTER_VISIBLE, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+	jump(all, LAYOUT_FILTER_VISIBLE, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 // Different `jump` implementations
 void layout_jump_tiling(bool all) {
-	jump(all, LAYOUT_FILTER_TILING, NULL, NULL, jump_overview_prepare_all_cb,
+	jump(all, LAYOUT_FILTER_TILING, NULL, jump_overview_prepare_cb,
 		jump_overview_restore_cb, NULL, NULL, NULL, NULL);
 }
 
 void layout_jump_floating(bool all) {
-	jump(all, LAYOUT_FILTER_FLOATING, NULL, NULL, jump_overview_prepare_all_cb,
+	jump(all, LAYOUT_FILTER_FLOATING, NULL, jump_overview_prepare_cb,
 		jump_overview_restore_cb, NULL, NULL, NULL, NULL);
 }
 
 void layout_jump_container(struct sway_container *container) {
-	jump(false, LAYOUT_FILTER_CONTAINER, NULL, NULL, jump_overview_prepare_all_cb,
+	jump(false, LAYOUT_FILTER_CONTAINER, NULL, jump_overview_prepare_cb,
 		jump_overview_restore_cb, NULL, NULL, NULL, NULL);
 }
 
 void layout_jump_trailmark(bool all) {
-	jump(all, LAYOUT_FILTER_TRAILMARK, NULL, NULL, jump_overview_prepare_all_cb,
+	jump(all, LAYOUT_FILTER_TRAILMARK, NULL, jump_overview_prepare_cb,
 		jump_overview_restore_cb, NULL, NULL, NULL, NULL);
 }
 
 void layout_jump_criteria(struct criteria *criteria) {
-	jump(true, LAYOUT_FILTER_ALL, criteria, NULL, jump_overview_prepare_all_cb,
+	jump(true, LAYOUT_FILTER_ALL, criteria, jump_overview_prepare_cb,
 		 jump_overview_restore_cb, NULL, NULL, NULL, NULL);
 }
 
 void layout_jump_all(bool all) {
-	jump(all, LAYOUT_FILTER_ALL, NULL, NULL, jump_overview_prepare_all_cb,
+	jump(all, LAYOUT_FILTER_ALL, NULL, jump_overview_prepare_cb,
 		jump_overview_restore_cb, NULL, NULL, NULL, NULL);
 }
 
@@ -2955,16 +2907,18 @@ static void jump_root_prepare_scratchpad_cb(struct jump_data *jump_data) {
 }
 
 static void jump_root_restore_scratchpad_cb(struct jump_data *jump_data) {
-	struct sway_workspace *workspace = jump_data->focused_workspace;
-	for (int i = 0; i < workspace->current.floating->length; ++i) {
-		struct sway_container *con = workspace->current.floating->items[i];
-		if (con->scratchpad) {
-			root_scratchpad_hide(con);
-		}
+	// Hide the scratchpad containers the jump showed, wherever they are now:
+	// the workspace it began in may be gone. Hiding one moves it to the end
+	// of root->scratchpad, so walk a copy
+	list_t *scratchpad = create_list();
+	list_cat(scratchpad, root->scratchpad);
+	for (int i = 0; i < scratchpad->length; ++i) {
+		root_scratchpad_hide(scratchpad->items[i]);
 	}
+	list_free(scratchpad);
 	if (jump_data->focus) {
 		struct sway_container *new_focus = container_get_by_id(jump_data->new_focus_id);
-		if (new_focus) {
+		if (new_focus && container_is_scratchpad_hidden_or_child(new_focus)) {
 			root_scratchpad_show(new_focus);
 		}
 	} else if (jump_data->old_focus) {
@@ -2975,8 +2929,8 @@ static void jump_root_restore_scratchpad_cb(struct jump_data *jump_data) {
 	}
 }
 
-void layout_jump_scratchpad(struct sway_workspace *workspace) {
-	jump(false, LAYOUT_FILTER_SCRATCHPAD, NULL, workspace, jump_overview_prepare_all_cb,
+void layout_jump_scratchpad(void) {
+	jump(false, LAYOUT_FILTER_SCRATCHPAD, NULL, jump_overview_prepare_cb,
 		jump_overview_restore_cb, jump_root_prepare_scratchpad_cb,
 		jump_root_restore_scratchpad_cb, NULL, NULL);
 }
@@ -3009,17 +2963,21 @@ static void workspace_toggle_jump_decoration(struct sway_workspace *ws, char *te
 static void jump_workspaces_handle_keyboard_key_end(void *data) {
 	struct jump_data *jump_data = data;
 
+	struct sway_workspace *target = NULL;
 	uint32_t n = 0;
 	for (int i = 0; i < root->outputs->length; ++i) {
 		struct sway_output *output = root->outputs->items[i];
-		for (int j = 0; j < output->current.workspaces->length; ++j) {
-			struct sway_workspace *child = output->current.workspaces->items[j];
+		for (int j = 0; j < output->workspaces->length; ++j) {
+			struct sway_workspace *child = output->workspaces->items[j];
 			if (jump_data->focus && n == jump_data->window_number) {
-				switch_workspace(child);
+				target = child;
 			}
 			++n;
 			workspace_toggle_jump_decoration(child, NULL);
 		}
+	}
+	if (target) {
+		switch_workspace(target);
 	}
 	if (!jump_data->focus && jump_data->old_focus) {
 		struct sway_container *old_focus = container_get_by_id(jump_data->old_focus_id);
@@ -3048,8 +3006,8 @@ static bool jump_workspaces_handle_button(struct sway_seat *seat, uint32_t time_
 			const double oscale = output->wlr_output->scale;
 			const double x = oscale * (seat->cursor->cursor->x - output->lx);
 			const double y = oscale * (seat->cursor->cursor->y - output->ly);
-			for (int j = 0; j < output->current.workspaces->length; ++j) {
-				struct sway_workspace *child = output->current.workspaces->items[j];
+			for (int j = 0; j < output->workspaces->length; ++j) {
+				struct sway_workspace *child = output->workspaces->items[j];
 				// If this workspace is the one under the cursor, set focused
 				// and jump_data->window_number to n
 				if (x >= child->jump.x &&
@@ -3081,7 +3039,7 @@ void layout_jump_workspaces() {
 	uint32_t nworkspaces = 0;
 	for (int i = 0; i < root->outputs->length; ++i) {
 		struct sway_output *output = root->outputs->items[i];
-		nworkspaces += output->current.workspaces->length;
+		nworkspaces += output->workspaces->length;
 	}
 	if (nworkspaces == 0) {
 		free(jump_data);
@@ -3099,8 +3057,8 @@ void layout_jump_workspaces() {
 
 	for (int i = 0, n = 0; i < root->outputs->length; ++i) {
 		struct sway_output *output = root->outputs->items[i];
-		for (int j = 0; j < output->current.workspaces->length; ++j) {
-			struct sway_workspace *child = output->current.workspaces->items[j];
+		for (int j = 0; j < output->workspaces->length; ++j) {
+			struct sway_workspace *child = output->workspaces->items[j];
 			char *label = generate_label(n++, config->jump_labels_keys_text, nkeys);
 			workspace_toggle_jump_decoration(child, label);
 			free(label);
@@ -3121,431 +3079,353 @@ void layout_jump_workspaces() {
 	override_input(true, jump_handle_keyboard_key, jump_data, jump_workspaces_handle_button, jump_data);
 }
 
-// When the workspace is scaled, offsets are not valid to check cursor or bounds,
-// because offsets and sizes are not scaled. We need to re-compute them using the
-// active offset as the only ground truth, with everything else relative to it.
+// Scroll gesture
+//
+// The gesture pans the workspace's viewport, and every container, tiled or
+// floating, is rendered displaced by the pan. The layout is the same as before
+// the gesture until it ends. A cancelled gesture goes back to the pan it
+// started with.
+//
+// If the workspace is locked, the gesture scrolls the tiling along one axis.
+// When it ends, it selects the window to focus, and when applying the
+// transaction, the pan resets, passing its value to the tiling containers.
+// Floating containers keep their layout coordinates, so they go back to
+// where they were.
+//
+// Pinned and columns move rigidly with the pan, but they recover their
+// correct positions when the transaction rearranges the layout.
+//
+// If the workspace is not locked (infinite canvas), the gesture pans freely
+// along both axes, the viewport stays where the gesture leaves it, and
+// nothing else changes. Focus does not follow the mouse until clicking a
+// window. The workspace doesn't need to be focused either.
 
-static struct sway_container *get_mouse_container(struct sway_seat *seat) {
-	struct sway_workspace *workspace = seat->workspace;
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-
-	// If there is a pinned container, check it before anything else
-	struct sway_container *pin = workspace->gesture.pin;
-	if (workspace->gesture.pin) {
-		if (seat->cursor->cursor->x >= pin->pending.x - scale * workspace->gaps_inner &&
-			seat->cursor->cursor->x < pin->pending.x + scale * (pin->pending.width + workspace->gaps_inner)) {
-			return pin;
-		}
-	}
-
-	struct sway_container *container = workspace->current.focused_inactive_child;
-	enum sway_container_layout layout = layout_get_type(workspace);
-	int active_idx = list_find(workspace->tiling, container);
-	if (layout == L_HORIZ) {
-		double offset = container->pending.x;
-		for (int i = active_idx; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			double x0 = offset - scale * workspace->gaps_inner;
-			double x1 = x0 + scale * (con->pending.width + 2.0 * workspace->gaps_inner);
-			if (seat->cursor->cursor->x >= x0 && seat->cursor->cursor->x < x1) {
-				return con;
-			}
-			offset = x1;
-		}
-		offset = container->pending.x;
-		for (int i = active_idx - 1; i >= 0; i--) {
-			struct sway_container *con = workspace->tiling->items[i];
-			double x1 = offset - scale * workspace->gaps_inner;
-			double x0 = x1 - scale * (con->pending.width + 2.0 * workspace->gaps_inner);
-			if (seat->cursor->cursor->x >= x0 && seat->cursor->cursor->x < x1) {
-				return con;
-			}
-			offset = x0;
-		}
-	} else {
-		double offset = container->pending.y;
-		for (int i = active_idx; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			double y0 = offset - scale * workspace->gaps_inner;
-			double y1 = y0 + scale * (con->pending.height + 2.0 * workspace->gaps_inner);
-			if (seat->cursor->cursor->y >= y0 && seat->cursor->cursor->y < y1) {
-				return con;
-			}
-			offset = y1;
-		}
-		offset = container->pending.y;
-		for (int i = active_idx - 1; i >= 0; i--) {
-			struct sway_container *con = workspace->tiling->items[i];
-			double y1 = offset - scale * workspace->gaps_inner;
-			double y0 = y1 - scale * (con->pending.height + 2.0 * workspace->gaps_inner);
-			if (seat->cursor->cursor->y >= y0 && seat->cursor->cursor->y < y1) {
-				return con;
-			}
-			offset = y0;
-		}
-	}
-	return container;
-}
-
-static void scroll_workspace(struct sway_workspace *workspace, double dx, double dy) {
-	if (layout_get_type(workspace) == L_HORIZ) {
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			con->pending.x += dx;
-		}
-	} else {
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			con->pending.y += dy;
-		}
-	}
-	node_set_dirty(&workspace->node);
-	transaction_commit_dirty();
-}
-
-static void scroll_container(struct sway_container *container, double dx, double dy) {
-	if (container->pending.layout == L_HORIZ) {
-		list_t *children = container->pending.children;
-		for (int i = 0; i < children->length; ++i) {
-			struct sway_container *con = children->items[i];
-			con->current.x += dx;
-			con->pending.x += dx;
-		}
-	} else {
-		list_t *children = container->pending.children;
-		for (int i = 0; i < children->length; ++i) {
-			struct sway_container *con = children->items[i];
-			con->current.y += dy;
-			con->pending.y += dy;
-		}
-	}
-	node_set_dirty(&container->node);
-	transaction_commit_dirty();
-}
-
-static void layout_scroll_float_pinned_container(struct sway_workspace *workspace) {
-	struct sway_container *pin = workspace->gesture.pin;
-	int pidx = list_find(workspace->tiling, pin);
-	if (pidx < 0) {
-		return;
-	}
-	// Move windows that are outside of the viewport on the pin side to be
-	// adjacent to the rest
-	enum sway_layout_pin pos = workspace->gesture.pin_position;
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	enum sway_container_layout layout = layout_get_type(workspace);
-	if (layout == L_HORIZ) {
-		const double move = scale * (2.0 * workspace->gaps_inner + pin->pending.width);
-		if (pos == PIN_BEGINNING) {
-			for (int i = 0; i < pidx; i++) {
-				struct sway_container *con = workspace->tiling->items[i];
-				con->pending.x += move;
-			}
-		} else {
-			for (int i = pidx + 1; i < workspace->tiling->length; i++) {
-				struct sway_container *con = workspace->tiling->items[i];
-				con->pending.x -= move;
-			}
-		}
-	} else {
-		const double move = scale * (2.0 * workspace->gaps_inner + pin->pending.height);
-		if (pos == PIN_BEGINNING) {
-			for (int i = 0; i < pidx; i++) {
-				struct sway_container *con = workspace->tiling->items[i];
-				con->pending.y += move;
-			}
-		} else {
-			for (int i = pidx + 1; i < workspace->tiling->length; i++) {
-				struct sway_container *con = workspace->tiling->items[i];
-				con->pending.y -= move;
-			}
-		}
-	}
-	// Float the pin
-	list_del(workspace->tiling, pidx);
-	list_add(workspace->floating, pin);
-	node_set_dirty(&workspace->node);
-	//node_set_dirty(&pin->node);
-	transaction_commit_dirty();
-}
-
-static void layout_scroll_unfloat_pinned_container(struct sway_workspace *workspace) {
-	struct sway_container *pin = workspace->gesture.pin;
-	int fidx = list_find(workspace->floating, pin);
-	if (fidx < 0) {
-		return;
-	}
-	enum sway_layout_pin pos = workspace->gesture.pin_position;
-	enum sway_container_layout layout = layout_get_type(workspace);
-	struct sway_seat *seat = input_manager_current_seat();
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	// There will be one container that overlaps the inner edge of the pin.
-	// That container's center point will give the future location of the
-	// container with respect to the pin.
-	bool inserted = false;
-	if (layout == L_HORIZ) {
-		const double px0 = pin->pending.x;
-		const double px1 = pin->pending.x + scale * pin->pending.width;
-		const double p = pos == PIN_BEGINNING ? px1 : px0;
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			const double cx1 = con->pending.x + scale * con->pending.width;
-			const double cm = con->pending.x + 0.5 * scale * con->pending.width;
-			if (cx1 > p) {
-				if (cm > p) {
-					list_insert(workspace->tiling, i, pin);
-					seat_set_focus_container(seat, pos == PIN_BEGINNING ? con : pin);
-				} else {
-					list_insert(workspace->tiling, i + 1, pin);
-					seat_set_focus_container(seat, pos == PIN_BEGINNING ? pin : con);
-				}
-				inserted = true;
-				break;
-			}
-		}
-	} else {
-		const double py0 = pin->pending.y;
-		const double py1 = pin->pending.y + pin->pending.height;
-		const double p = pos == PIN_BEGINNING ? py1 : py0;
-		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			const double cy1 = con->pending.y + con->pending.height;
-			const double cm = con->pending.y + 0.5 * con->pending.height;
-			if (cy1 > p) {
-				if (cm > p) {
-					list_insert(workspace->tiling, i, pin);
-					seat_set_focus_container(seat, pos == PIN_BEGINNING ? con : pin);
-				} else {
-					list_insert(workspace->tiling, i + 1, pin);
-					seat_set_focus_container(seat, pos == PIN_BEGINNING ? pin : con);
-				}
-				inserted = true;
-				break;
-			}
-		}
-	}
-	if (!inserted) {
-		list_add(workspace->tiling, pin);
-		seat_set_focus_container(seat, pin);
-	}
-	list_del(workspace->floating, fidx);
-	layout_pin_set(workspace, pin, pos);
-	node_set_dirty(&workspace->node);
-	node_set_dirty(&pin->node);
-	transaction_commit_dirty();
-	workspace->gesture.scrolling = false;
-}
-
-// Gestures
-bool layout_scroll_begin(struct sway_seat *seat) {
-	animation_set_type(ANIMATION_DISABLED);
-	struct sway_workspace *workspace = seat->workspace;
-	// Check if we can scroll
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	double total_width = 0.0, max_height = 0.0;
-	const int gap = workspace->gaps_inner;
+// The top level container under the pointer, the active one if there is none
+static struct sway_container *scroll_pointer_container(struct sway_seat *seat,
+		struct sway_workspace *workspace) {
+	double x, y;
+	cursor_get_global_position(seat->cursor, workspace, &x, &y);
+	struct sway_layout_transform transform;
+	layout_transform_workspace_get(workspace, false, &transform);
+	layout_transform_point_inv(&transform, &x, &y);
+	const bool horizontal = layout_get_type(workspace) == L_HORIZ;
+	const double gaps = workspace->gaps_inner;
+	const double p = horizontal ? x - workspace->pan.x : y - workspace->pan.y;
 	for (int i = 0; i < workspace->tiling->length; ++i) {
 		struct sway_container *con = workspace->tiling->items[i];
-		total_width += scale * (con->pending.width + 2.0 * gap);
-		double total_height = 0.0;
-		for (int j = 0; j < con->pending.children->length; ++j) {
-			struct sway_container *child = con->pending.children->items[j];
-			total_height += scale * (child->pending.height + 2.0 * gap);
-		}
-		if (total_height > max_height) {
-			max_height = total_height;
+		const double beg = (horizontal ? con->pending.x : con->pending.y) - gaps;
+		const double size = horizontal ? con->pending.width : con->pending.height;
+		if (p >= beg && p < beg + size + 2.0 * gaps) {
+			return con;
 		}
 	}
-	bool can_scroll_x = total_width > workspace->width;
-	bool can_scroll_y = max_height > workspace->height;
-	if (!can_scroll_x && !can_scroll_y) {
+	return workspace->current.focused_inactive_child;
+}
+
+// Fraction of the workspace size the container needs to enter to be picked
+#define SCROLL_PICK_FRACTION 0.01
+
+// The farthest sibling after the active one (before it, if the content moved
+// toward the end) that the gesture left with its nearest edge in view
+static struct sway_container *scroll_pick(struct sway_workspace *workspace,
+		list_t *children, struct sway_container *active, bool horizontal) {
+	const double pan = horizontal ? workspace->pan.x : workspace->pan.y;
+	// The pan may come from a gesture before this one
+	const double moved = horizontal ? workspace->pan.dx : workspace->pan.dy;
+	struct wlr_fbox vp;
+	layout_workspace_box(workspace, &vp);
+	const int active_idx = max(list_find(children, active), 0);
+	if (moved < 0.0) {
+		for (int i = children->length - 1; i > active_idx; i--) {
+			struct sway_container *con = children->items[i];
+			if (horizontal) {
+				if (pan + con->pending.x < vp.x + (1.0 - SCROLL_PICK_FRACTION) * vp.width) {
+					return con;
+				}
+			} else {
+				if (pan + con->pending.y < vp.y + (1.0 - SCROLL_PICK_FRACTION) * vp.height) {
+					return con;
+				}
+			}
+		}
+	} else if (moved > 0.0) {
+		for (int i = 0; i < active_idx; ++i) {
+			struct sway_container *con = children->items[i];
+			if (horizontal) {
+				if (pan + con->pending.x + con->pending.width > vp.x + SCROLL_PICK_FRACTION * vp.width) {
+					return con;
+				}
+			} else {
+				if (pan + con->pending.y + con->pending.height > vp.y + SCROLL_PICK_FRACTION * vp.height) {
+					return con;
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+// Select a window, NULL if none
+static struct sway_container *scroll_selection(struct sway_seat *seat,
+		struct sway_workspace *workspace) {
+	if (workspace->tiling->length == 0 || workspace->pan.axis == SCROLL_AXIS_NONE) {
+		return NULL;
+	}
+	// The gesture selects along the axis it moved most
+	const bool horizontal = workspace->pan.axis == SCROLL_AXIS_HORIZONTAL;
+	struct sway_container *pick;
+	if (horizontal == (layout_get_type(workspace) == L_HORIZ)) {
+		pick = scroll_pick(workspace, workspace->tiling,
+			workspace->current.focused_inactive_child, horizontal);
+	} else {
+		// Inside the column (or row) under the pointer
+		struct sway_container *container = scroll_pointer_container(seat, workspace);
+		if (!container || !container->pending.children) {
+			return NULL;
+		}
+		pick = scroll_pick(workspace, container->pending.children,
+			container->current.focused_inactive_child, horizontal);
+	}
+	if (pick && !pick->view) {
+		struct sway_container *view = seat_get_focus_inactive_view(seat, &pick->node);
+		pick = view ? view : pick->current.focused_inactive_child;
+	}
+	// The current state may still have a window that is closing
+	return pick && !pick->node.destroying ? pick : NULL;
+}
+
+// The animated pan follows the gesture. This also keeps its velocity for the
+// animation that starts when the gesture ends
+static void scroll_track(struct sway_workspace *workspace) {
+	struct sway_animation_clock *clock = output_animation_clock(workspace->output);
+	animated_variable_track(&workspace->animation.pan_x, workspace->pan.x,
+		clock, workspace);
+	animated_variable_track(&workspace->animation.pan_y, workspace->pan.y,
+		clock, workspace);
+}
+
+static void scroll_untrack(struct sway_workspace *workspace) {
+	animation_manager_untrack(server.animation_manager, workspace);
+}
+
+void layout_scroll_cancel(struct sway_seat *seat) {
+	struct sway_workspace *workspace = seat->scroll_workspace;
+	if (!workspace) {
+		return;
+	}
+	seat->scroll_workspace = NULL;
+	workspace->pan.x = workspace->pan.start_x;
+	workspace->pan.y = workspace->pan.start_y;
+	scroll_untrack(workspace);
+	// The layout did not change, so there is nothing to arrange or commit;
+	// only the viewport goes back to where it was
+	const struct sway_animation_options options = {
+		.spec = animation_get_spec(ANIMATION_GESTURE),
+		.clock = output_animation_clock(workspace->output),
+	};
+	animated_variable_set(&workspace->animation.pan_x, workspace->pan.x, &options);
+	animated_variable_set(&workspace->animation.pan_y, workspace->pan.y, &options);
+	animation_manager_damage(server.animation_manager, options.clock);
+}
+
+// The scrolling workspace, NULL if none
+static struct sway_workspace *seat_scroll_workspace(struct sway_seat *seat) {
+	struct sway_workspace *workspace = seat->scroll_workspace;
+	// Panning a viewport that is not locked does not need focus, only a
+	// workspace that is on screen
+	if (workspace && workspace != seat->workspace &&
+			(layout_locked(workspace) || !workspace_is_visible(workspace))) {
+		// The seat left the workspace in the middle of the gesture
+		layout_scroll_cancel(seat);
+	}
+	return seat->scroll_workspace;
+}
+
+bool layout_scroll_begin(struct sway_seat *seat, struct sway_workspace *workspace) {
+	// A gesture that did not end is replaced by this one
+	layout_scroll_cancel(seat);
+	if (!workspace) {
 		return false;
 	}
-
-	workspace->gesture.scrolling = true;
-	workspace->gesture.dx = 0.0;
-	workspace->gesture.dy = 0.0;
-
-	// If there is a pinned container, float it.
-	struct sway_container *pin = layout_pin_enabled(workspace) ? layout_pin_get_container(workspace) : NULL;
-	workspace->gesture.pin = pin;
-	enum sway_container_layout layout = layout_get_type(workspace);
-	if (pin &&
-		((layout == L_HORIZ && can_scroll_x) ||
-		 (layout == L_VERT && can_scroll_y))) {
-		workspace->gesture.pin_position = layout_pin_get_position(workspace);
-		layout_pin_remove(workspace, pin);
-		layout_scroll_float_pinned_container(workspace);
+	if (workspace->pan.edge_panning > 0) {
+		// A pointer is already panning the viewport
+		return false;
 	}
+	// Check if we can scroll. An infinite canvas always can
+	if (layout_locked(workspace)) {
+		double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
+		const bool horizontal = layout_get_type(workspace) == L_HORIZ;
+		double along = 0.0, across = 0.0;
+		const int gap = workspace->gaps_inner;
+		for (int i = 0; i < workspace->tiling->length; ++i) {
+			struct sway_container *con = workspace->tiling->items[i];
+			along += scale * ((horizontal ? con->pending.width : con->pending.height) + 2.0 * gap);
+			across = fmax(across, scale * toplevel_extent(con, horizontal, gap));
+		}
+		if (along <= (horizontal ? workspace->width : workspace->height) &&
+				across <= (horizontal ? workspace->height : workspace->width)) {
+			return false;
+		}
+	}
+	seat->scroll_workspace = workspace;
+	// Reset position if the gesture is cancelled, and also the reference to know
+	// the gesture pan amount
+	workspace->pan.start_x = workspace->pan.x;
+	workspace->pan.start_y = workspace->pan.y;
+	// Continue from what is on screen
+	workspace->pan.x = workspace->animation.pan_x.value;
+	workspace->pan.y = workspace->animation.pan_y.value;
+	workspace->pan.dx = workspace->pan.dy = 0.0;
+	workspace->pan.raw_x = workspace->pan.raw_y = 0.0;
+	workspace->pan.axis = SCROLL_AXIS_NONE;
+	scroll_track(workspace);
 	return true;
 }
 
+// Minimum distance in layout units for a gesture to decide the scrolling axis
+#define SCROLL_AXIS_THRESHOLD 16.0
+
 void layout_scroll_update(struct sway_seat *seat, double dx, double dy, float sensitivity) {
-	animation_set_type(ANIMATION_DISABLED);
-	struct sway_workspace *workspace = seat->workspace;
+	struct sway_workspace *workspace = seat_scroll_workspace(seat);
+	if (!workspace) {
+		return;
+	}
+	if (!layout_locked(workspace)) {
+		// Free panning when unlocked
+		workspace->pan.x += sensitivity * dx;
+		workspace->pan.dx += sensitivity * dx;
+		workspace->pan.y += sensitivity * dy;
+		workspace->pan.dy += sensitivity * dy;
+		scroll_track(workspace);
+		return;
+	}
 	if (workspace->tiling->length == 0) {
 		return;
 	}
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	dx *= sensitivity * scale;
-	dy *= sensitivity * scale;
-
-	workspace->gesture.dx += dx;
-	workspace->gesture.dy += dy;
-	if (layout_get_type(workspace) == L_HORIZ) {
-		scroll_container(get_mouse_container(seat), 0.0, dy);
-		scroll_workspace(workspace, dx, 0.0);
+	if (workspace->pan.axis == SCROLL_AXIS_NONE) {
+		workspace->pan.raw_x += dx;
+		workspace->pan.raw_y += dy;
+		dx = workspace->pan.raw_x;
+		dy = workspace->pan.raw_y;
+		if (sqrt(dx * dx + dy * dy) < SCROLL_AXIS_THRESHOLD) {
+			return;
+		}
+		// Then it catches up with what it moved along that axis
+		workspace->pan.axis = fabs(dx) > fabs(dy) ?
+			SCROLL_AXIS_HORIZONTAL : SCROLL_AXIS_VERTICAL;
+	}
+	// The gesture only pans along its axis until it ends
+	if (workspace->pan.axis == SCROLL_AXIS_HORIZONTAL) {
+		workspace->pan.x += sensitivity * dx;
+		workspace->pan.dx += sensitivity * dx;
 	} else {
-		scroll_container(get_mouse_container(seat), dx, 0.0);
-		scroll_workspace(workspace, 0.0, dy);
+		workspace->pan.y += sensitivity * dy;
+		workspace->pan.dy += sensitivity * dy;
+	}
+	scroll_track(workspace);
+}
+
+// Project where friction would stop the movement given the panning velocity
+static void scroll_project(struct sway_workspace *workspace) {
+	const double friction = config->gesture_scroll_friction;
+	if (friction <= 0.0) {
+		return;
+	}
+	const double dx = animated_variable_get_velocity(&workspace->animation.pan_x) / friction;
+	const double dy = animated_variable_get_velocity(&workspace->animation.pan_y) / friction;
+	if (fabs(dx) >= 1.0) {
+		workspace->pan.x += dx;
+		workspace->pan.dx += dx;
+	}
+	if (fabs(dy) >= 1.0) {
+		workspace->pan.y += dy;
+		workspace->pan.dy += dy;
 	}
 }
 
-static void scroll_end_horizontal(struct sway_seat *seat, list_t *children, int active_idx,
-		enum sway_layout_direction scrolling_direction) {
-	struct sway_container *active = children->items[active_idx];
-	struct sway_workspace *workspace = active->pending.workspace;
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	if (scrolling_direction == DIR_LEFT) {
-		struct sway_container *new_active = children->items[children->length - 1];
-		double offset = active->pending.x + scale * (active->pending.width + 2.0 * workspace->gaps_inner);
-		// Take the first after active that has its left edge in the viewport
-		for (int i = active_idx + 1; i < children->length; ++i) {
-			struct sway_container *con = children->items[i];
-			double x0 = offset;
-			if (x0 > 0 && x0 < workspace->width) {
-				new_active = con;
-				break;
-			}
-			offset += scale * (con->pending.width + 2.0 * workspace->gaps_inner);
+// Transfer what the gesture panned to the tiling containers before committing
+// the transaction
+static void scroll_translate(struct sway_container *container, double dx, double dy) {
+	container->pending.x += dx;
+	container->pending.y += dy;
+	node_set_dirty(&container->node);
+	if (container->pending.children) {
+		for (int i = 0; i < container->pending.children->length; ++i) {
+			scroll_translate(container->pending.children->items[i], dx, dy);
 		}
-		if (new_active->pending.children) {
-			new_active = new_active->current.focused_inactive_child;
-		}
-		seat_set_focus_container(seat, new_active);
-    } else if (scrolling_direction == DIR_RIGHT) {
-		struct sway_container *new_active = children->items[0];
-		double offset = active->pending.x - 2.0 * scale * workspace->gaps_inner;
-		// Take the first before active that has its right edge in the viewport
-		for (int i = active_idx - 1; i >= 0; i--) {
-			struct sway_container *con = children->items[i];
-			double x1 = offset;
-			if (x1 > 0 && x1 < workspace->width) {
-				new_active = con;
-				break;
-			}
-			offset -= scale * (con->pending.width + 2.0 * workspace->gaps_inner);
-		}
-		if (new_active->pending.children) {
-			new_active = new_active->current.focused_inactive_child;
-		}
-		seat_set_focus_container(seat, new_active);
 	}
 }
 
-static void scroll_end_vertical(struct sway_seat *seat, list_t *children, int active_idx,
-		enum sway_layout_direction scrolling_direction) {
-	struct sway_container *active = children->items[active_idx];
-	struct sway_workspace *workspace = active->pending.workspace;
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	if (scrolling_direction == DIR_UP) {
-		struct sway_container *new_active = children->items[children->length - 1];
-		double offset = active->pending.y + scale * (active->pending.height + 2.0 * workspace->gaps_inner);
-		// Take the first after active that has its top edge in the viewport
-		for (int i = active_idx + 1; i < children->length; ++i) {
-			struct sway_container *con = children->items[i];
-			double y0 = offset;
-			if (y0 > 0 && y0 < workspace->height) {
-				new_active = con;
-				break;
-			}
-			offset += scale * (con->pending.height + 2.0 * workspace->gaps_inner);
+static void scroll_update_containers(struct sway_workspace *workspace,
+		struct sway_container *column) {
+	const bool horizontal = layout_get_type(workspace) == L_HORIZ;
+	const double pan_x = workspace->pan.x - workspace->pan.start_x;
+	const double pan_y = workspace->pan.y - workspace->pan.start_y;
+	for (int i = 0; i < workspace->tiling->length; ++i) {
+		struct sway_container *con = workspace->tiling->items[i];
+		if (layout_container_pans(con)) {
+			scroll_translate(con, horizontal ? pan_x : 0.0, horizontal ? 0.0 : pan_y);
 		}
-		if (new_active->pending.children) {
-			new_active = new_active->current.focused_inactive_child;
-		}
-		seat_set_focus_container(seat, new_active);
-    } else if (scrolling_direction == DIR_DOWN) {
-		struct sway_container *new_active = children->items[0];
-		double offset = active->pending.y - 2.0 * scale * workspace->gaps_inner;
-		// Take the first before active that has its bottom edge in the viewport
-		for (int i = active_idx - 1; i >= 0; i--) {
-			struct sway_container *con = children->items[i];
-			double y1 = offset;
-			if (y1 > 0 && y1 < workspace->height) {
-				new_active = con;
-				break;
-			}
-			offset -= scale * (con->pending.height + 2.0 * workspace->gaps_inner);
-		}
-		if (new_active->pending.children) {
-			new_active = new_active->current.focused_inactive_child;
-		}
-		seat_set_focus_container(seat, new_active);
 	}
+	if (column && !column->view && layout_container_pans(column)) {
+		for (int i = 0; i < column->pending.children->length; ++i) {
+			scroll_translate(column->pending.children->items[i],
+				horizontal ? 0.0 : pan_x, horizontal ? pan_y : 0.0);
+		}
+	}
+	node_set_dirty(&workspace->node);
 }
 
-static bool scrolling_in_pin_direction(enum sway_container_layout layout,
-		enum sway_layout_direction dir) {
-	if ((layout == L_HORIZ && (dir == DIR_LEFT || dir == DIR_RIGHT)) ||
-		(layout == L_VERT && (dir == DIR_UP || dir == DIR_DOWN))) {
-		return true;
+// Gesture ended. Refocus and arrange
+static void scroll_end(struct sway_seat *seat, struct sway_workspace *workspace) {
+	scroll_project(workspace);
+	scroll_untrack(workspace);
+
+	if (layout_locked(workspace)) {
+		struct sway_container *focus = scroll_selection(seat, workspace);
+		struct sway_container *column = focus ? focus :
+			seat_get_focus_inactive_tiling(seat, workspace);
+		if (column) {
+			column = container_toplevel_ancestor(column);
+		}
+		scroll_update_containers(workspace, column);
+		// The viewport goes back where it was after adding the pan to the
+		// tiling containers' positions
+		workspace->pan.x = workspace->pan.start_x;
+		workspace->pan.y = workspace->pan.start_y;
+
+		transaction_set_animation(ANIMATION_GESTURE);
+		if (focus) {
+			seat_set_focus_container(seat, focus);
+		}
+	} else if (workspace->pan.dx != 0.0 || workspace->pan.dy != 0.0) {
+		// In infinite mode, the viewport stays where the gesture left it,
+		// and the focus it had
+		workspace->pan.hold_focus = true;
 	}
-	return false;
+	arrange_workspace(workspace);
+	transaction_set_animation(ANIMATION_GESTURE);
+	transaction_commit_dirty();
 }
 
 bool layout_scroll_end(struct sway_seat *seat) {
-	animation_set_type(ANIMATION_DEFAULT);
-	struct sway_workspace *workspace = seat->workspace;
-	if (!workspace->gesture.scrolling) {
+	struct sway_workspace *workspace = seat_scroll_workspace(seat);
+	if (!workspace) {
 		return false;
 	}
-
-	enum sway_layout_direction scrolling_direction;
-	enum sway_container_layout layout = layout_get_type(workspace);
-	if (fabs(workspace->gesture.dx) > fabs(workspace->gesture.dy)) {
-		scrolling_direction = workspace->gesture.dx > 0.0 ? DIR_RIGHT : DIR_LEFT;
-	} else {
-		scrolling_direction = workspace->gesture.dy > 0.0 ? DIR_DOWN : DIR_UP;
-	}
-
-	if (workspace->gesture.pin) {
-		layout_scroll_unfloat_pinned_container(workspace);
-		if (scrolling_in_pin_direction(layout, scrolling_direction)) {
-			return true;
-		}
-	}
-
-	workspace->gesture.scrolling = false;
-	if (workspace->tiling->length == 0) {
-		return true;
-	}
-	if (scrolling_direction == DIR_LEFT || scrolling_direction == DIR_RIGHT) {
-		if (layout == L_HORIZ) {
-			struct sway_container *active = workspace->current.focused_inactive_child;
-			int active_idx = max(list_find(workspace->tiling, active), 0);
-			scroll_end_horizontal(seat, workspace->tiling, active_idx, scrolling_direction);
-		} else {
-			struct sway_container *container = get_mouse_container(seat);
-			struct sway_container *active = container->current.focused_inactive_child;
-			int active_idx = max(list_find(container->pending.children, active), 0);
-			scroll_end_horizontal(seat, container->pending.children, active_idx, scrolling_direction);			
-		}
-	} else {
-		if (layout == L_HORIZ) {
-			struct sway_container *container = get_mouse_container(seat);
-			struct sway_container *active = container->current.focused_inactive_child;
-			int active_idx = max(list_find(container->pending.children, active), 0);
-			scroll_end_vertical(seat, container->pending.children, active_idx, scrolling_direction);			
-		} else {
-			struct sway_container *active = workspace->current.focused_inactive_child;
-			int active_idx = max(list_find(workspace->tiling, active), 0);
-			scroll_end_vertical(seat, workspace->tiling, active_idx, scrolling_direction);
-		}
-	}
-	arrange_workspace(workspace);
-	transaction_commit_dirty();
+	seat->scroll_workspace = NULL;
+	scroll_end(seat, workspace);
 	return true;
+}
+
+bool layout_scroll_holds_focus(struct sway_workspace *workspace) {
+	return workspace && workspace->pan.hold_focus;
+}
+
+void layout_scroll_release_focus(struct sway_workspace *workspace) {
+	if (workspace) {
+		workspace->pan.hold_focus = false;
+	}
 }
 
 bool layout_pin_enabled(struct sway_workspace *workspace) {
@@ -3565,10 +3445,8 @@ bool layout_pin_enabled(struct sway_workspace *workspace) {
 
 void layout_pin_set(struct sway_workspace *workspace, struct sway_container *container,
 		enum sway_layout_pin pos) {
-	if (container->pending.parent) {
-		// We pin top level containers
-		container = container->pending.parent;
-	}
+	// We pin top level containers
+	container = container_toplevel_ancestor(container);
 
 	// Toggling logic
 	if (workspace->layout.pin.container == container) {
@@ -3586,12 +3464,6 @@ void layout_pin_set(struct sway_workspace *workspace, struct sway_container *con
 	arrange_workspace(workspace);
 }
 
-void layout_pin_remove(struct sway_workspace *workspace, struct sway_container *container) {
-	if (workspace->layout.pin.container == container) {
-		workspace->layout.pin.container = NULL;
-	}
-}
-
 struct sway_container *layout_pin_get_container(struct sway_workspace *workspace) {
 	return workspace->layout.pin.container;
 }
@@ -3605,9 +3477,9 @@ enum sway_layout_pin layout_pin_get_position(struct sway_workspace *workspace) {
 // Toggle a selection: depending on mode, chooses a top level or view container
 void layout_selection_toggle(struct sway_container *container) {
 	struct sway_workspace *workspace = container->pending.workspace;
-	if (layout_get_type(workspace) == layout_modifiers_get_mode(workspace) &&
-		container->pending.parent) {
-		container = container->pending.parent;
+	if (workspace && container->pending.parent &&
+			layout_get_type(workspace) == layout_modifiers_get_mode(workspace)) {
+		container = container_toplevel_ancestor(container);
 	}
 	container->selected = !container->selected;
 	node_set_dirty(&container->node);
@@ -3626,45 +3498,22 @@ void layout_selection_workspace(struct sway_workspace *workspace) {
 	node_set_dirty(&workspace->node);
 }
 
+static void selection_clear(struct sway_container *container, void *data) {
+	if (container->selected) {
+		container->selected = false;
+		node_set_dirty(&container->node);
+		*(bool *)data = true;
+	}
+}
+
 // Resets the selection
 void layout_selection_reset() {
 	for (int o = 0; o < root->outputs->length; ++o) {
 		struct sway_output *output = root->outputs->items[o];
-		for (int w = 0; w < output->current.workspaces->length; ++w) {
+		for (int w = 0; w < output->workspaces->length; ++w) {
 			bool selected = false;
-			struct sway_workspace *workspace = output->current.workspaces->items[w];
-			for (int i = 0; i < workspace->floating->length; ++i) {
-				struct sway_container *con = workspace->floating->items[i];
-				if (con->selected) {
-					con->selected = false;
-					selected = true;
-				}
-				if (con->pending.children) {
-					for (int j = 0; j < con->pending.children->length; ++j) {
-						struct sway_container *child = con->pending.children->items[j];
-						if (child->selected) {
-							child->selected = false;
-							selected = true;
-						}
-					}
-				}
-			}
-			for (int i = 0; i < workspace->tiling->length; ++i) {
-				struct sway_container *con = workspace->tiling->items[i];
-				if (con->selected) {
-					con->selected = false;
-					selected = true;
-				}
-				if (con->pending.children) {
-					for (int j = 0; j < con->pending.children->length; ++j) {
-						struct sway_container *child = con->pending.children->items[j];
-						if (child->selected) {
-							child->selected = false;
-							selected = true;
-						}
-					}
-				}
-			}
+			struct sway_workspace *workspace = output->workspaces->items[w];
+			workspace_for_each_container(workspace, selection_clear, &selected);
 			if (selected) {
 				node_set_dirty(&workspace->node);
 			}
@@ -3672,194 +3521,163 @@ void layout_selection_reset() {
 	}
 }
 
-static struct sway_container *wrap_children_into_container(struct sway_workspace *new_workspace,
-		list_t *children, struct sway_container *old_parent, enum sway_container_layout layout) {
-	struct sway_container *cont = container_create(NULL);
-	cont->current.width = old_parent->current.width;
-	cont->current.height = old_parent->current.height;
-	cont->pending.width = old_parent->pending.width;
-	cont->pending.height = old_parent->pending.height;
-	cont->width_fraction = old_parent->width_fraction;
-	cont->height_fraction = old_parent->height_fraction;
-	cont->current.x = old_parent->current.x;
-	cont->current.y = old_parent->current.y;
-	cont->pending.x = old_parent->pending.x;
-	cont->pending.y = old_parent->pending.y;
-	cont->pending.layout = layout;
-
-	cont->pending.children = children;
-	cont->current.fullscreen_layout = FULLSCREEN_DISABLED;
-	cont->pending.fullscreen_layout = FULLSCREEN_DISABLED;
-	for (int i = 0; i < children->length; ++i) {
-		struct sway_container *child = children->items[i];
-		child->pending.parent = cont;
-		child->pending.workspace = new_workspace;
-		if (child->current.fullscreen_layout == FULLSCREEN_ENABLED) {
-			cont->current.fullscreen_layout = FULLSCREEN_ENABLED;
-		}
-		if (child->pending.fullscreen_layout == FULLSCREEN_ENABLED) {
-			cont->pending.fullscreen_layout = FULLSCREEN_ENABLED;
-		}
-	}
-	cont->pending.workspace = new_workspace;
-	container_update_representation(cont);
-	container_update_representation(old_parent);
-	node_set_dirty(&cont->node);
-	return cont;
-}
-
-static bool add_selected_children(struct sway_workspace *workspace, list_t *list,
-		struct sway_container *container, enum sway_container_layout layout) {
+static bool selection_whole(struct sway_container *container) {
 	if (container->selected) {
-		// Move floating containers to a position in the new workspace
-		if (container->view) {
-			double dx = workspace->x - container->pending.workspace->x;
-			double dy = workspace->y - container->pending.workspace->y;
-			container->pending.x += dx;
-			container->pending.y += dy;
-		}
-		container->pending.workspace = workspace;
-		container->pending.layout = layout;
-		container->selected = false;
-		list_add(list, container);
 		return true;
 	}
-	if (container->pending.children) {
-		list_t *selection = create_list();
-		int i = 0;
-		while (i < container->pending.children->length) {
-			struct sway_container *child = container->pending.children->items[i];
-			if (child->selected) {
-				child->selected = false;
-				list_del(container->pending.children, i);
-				list_add(selection, child);
-			} else {
-				++i;
-			}
-		}
-		if (selection->length > 0) {
-			struct sway_container *new_parent = wrap_children_into_container(workspace, selection, container, layout);
-			list_add(list, new_parent);
-			if (container->pending.children->length == 0) {
-				return true;
-			}
-		} else {
-			list_free(selection);
+	list_t *children = container->pending.children;
+	if (!children || children->length == 0) {
+		return false;
+	}
+	for (int i = 0; i < children->length; ++i) {
+		if (!selection_whole(children->items[i])) {
+			return false;
 		}
 	}
-	return false;
+	return true;
+}
+
+// Adds container to the selection list if it has to be moved.
+// A container with every child selected is selected as a whole.
+// The children of a selected container move with it.
+static void selection_add(struct sway_container *container, void *data) {
+	list_t *selection = data;
+	if (selection_whole(container)) {
+		layout_selection_set(container, true);
+	}
+	struct sway_container *parent = container->pending.parent;
+	if (container->selected && !(parent && parent->selected)) {
+		list_add(selection, container);
+	}
+}
+
+static void selection_release(struct sway_container *container, void *data) {
+	struct sway_workspace *workspace = data;
+	layout_selection_set(container, false);
+	if (container->pending.fullscreen_mode != FULLSCREEN_NONE &&
+			container->pending.workspace != workspace) {
+		container_fullscreen_disable(container);
+	}
+}
+
+static void selection_moved(struct sway_container *container, void *data) {
+	if (container->view) {
+		ipc_event_window(container, "move");
+	}
+}
+
+static void selection_move_floating(struct sway_container *container,
+		struct sway_workspace *workspace) {
+	if (container_is_scratchpad_hidden(container)) {
+		root_scratchpad_show(container);
+	}
+	struct sway_workspace *old_workspace = container->pending.workspace;
+	if (!old_workspace || old_workspace == workspace) {
+		return;
+	}
+	struct wlr_fbox old_vp, vp;
+	layout_viewport_box(container, &old_vp);
+	workspace_add_floating(workspace, container);
+	layout_viewport_box(container, &vp);
+	floating_fix_coordinates(container, &old_vp, &vp);
+	if (container->scratchpad && workspace->output) {
+		output_get_box(workspace->output, &container->transform);
+	}
 }
 
 // Move the selection to workspace, with a location given by the current mode modifier
 bool layout_selection_move(struct sway_workspace *new_workspace) {
-	// All the selected top level containers will be added to a list. In that list
-	// there will also be new top level containers for selected non-top level containers.
-	// The containers in the list will get their final location and container type
-	// depending on the insertion modifier and the target workspace layout type.
-	enum sway_container_layout layout = layout_get_type(new_workspace) == L_HORIZ ? L_VERT : L_HORIZ;
-	list_t *tiling_selection = create_list();
-	list_t *floating_selection = create_list();
-	for (int o = 0; o < root->outputs->length; ++o) {
-		struct sway_output *output = root->outputs->items[o];
-		for (int w = 0; w < output->current.workspaces->length; ++w) {
-			int selected = tiling_selection->length + floating_selection->length;
-			struct sway_workspace *workspace = output->current.workspaces->items[w];
-			list_t *to_delete_floating = create_list();
-			for (int i = 0; i < workspace->floating->length; ++i) {
-				struct sway_container *con = workspace->floating->items[i];
-				if (add_selected_children(new_workspace, floating_selection, con, layout)) {
-					list_add(to_delete_floating, con);
-				} else {
-					arrange_container(con);
-					node_set_dirty(&con->node);
-				}
-			}
-			list_t *to_delete_tiling = create_list();
-			for (int i = 0; i < workspace->tiling->length; ++i) {
-				struct sway_container *con = workspace->tiling->items[i];
-				if (add_selected_children(new_workspace, tiling_selection, con, layout)) {
-					list_add(to_delete_tiling, con);
-				} else {
-					arrange_container(con);
-					node_set_dirty(&con->node);
-				}
-			}
-			// Remove containers from the workspace lists
-			for (int i = 0; i < to_delete_floating->length; ++i) {
-				struct sway_container *con = to_delete_floating->items[i];
-				list_del(workspace->floating, list_find(workspace->floating, con));
-			}
-			for (int i = 0; i < to_delete_tiling->length; ++i) {
-				struct sway_container *con = to_delete_tiling->items[i];
-				list_del(workspace->tiling, list_find(workspace->tiling, con));
-			}
-			// If there was a selection, re-arrange the workspace
-			if (tiling_selection->length + floating_selection->length > selected) {
-				arrange_workspace(workspace);
-				workspace_update_representation(workspace);
-				workspace_consider_destroy(workspace);
-				node_set_dirty(&workspace->node);
-			}
-			// Now finally remove the containers (and possibly the workspace)
-			for (int i = 0; i < to_delete_floating->length; ++i) {
-				struct sway_container *con = to_delete_floating->items[i];
-				if (con->pending.children &&con->pending.children->length == 0) {
-					container_reap_empty(con);
-				}
-			}
-			for (int i = 0; i < to_delete_tiling->length; ++i) {
-				struct sway_container *con = to_delete_tiling->items[i];
-				if (con->pending.children && con->pending.children->length == 0) {
-					container_reap_empty(con);
-				}
-			}
-			list_free(to_delete_floating);
-			list_free(to_delete_tiling);
-		}
+	list_t *selection = create_list();
+	root_for_each_container(selection_add, selection);
+	if (selection->length == 0) {
+		list_free(selection);
+		return false;
 	}
-	bool changed = tiling_selection->length + floating_selection->length > 0;
-	// Insert tiled containers
-	struct sway_container *active = new_workspace->current.focused_inactive_child;
-	int index = layout_insert_compute_index(new_workspace->tiling, active, layout_modifiers_get_insert(new_workspace));
-	for (int i = tiling_selection->length - 1; i >= 0; i--) {
-		struct sway_container *con = tiling_selection->items[i];
-		workspace_insert_tiling_direct(new_workspace, con, index);
+	for (int i = 0; i < selection->length; ++i) {
+		struct sway_container *con = selection->items[i];
+		selection_release(con, new_workspace);
+		container_for_each_child(con, selection_release, new_workspace);
 	}
-	list_free(tiling_selection);
-	// Insert floating containers
-	for (int i = 0; i < floating_selection->length; ++i) {
-		struct sway_container *con = floating_selection->items[i];
-		workspace_add_floating(new_workspace, con);
+
+	// Switch to the new workspace before moving anything
+	struct sway_seat *seat = input_manager_current_seat();
+	if (seat_get_focused_workspace(seat) != new_workspace) {
+		switch_workspace(new_workspace);
 	}
-	list_free(floating_selection);
-	// Set focus
-	if (changed) {
-		arrange_workspace(new_workspace);
-		struct sway_seat *seat = input_manager_current_seat();
-		bool should_focus = layout_modifiers_get_focus(new_workspace);
-		if (should_focus) {
-			struct sway_container *focus;
-			if (new_workspace->tiling->length > 0) {
-				focus = (struct sway_container *) new_workspace->tiling->items[index];
-			} else {
-				focus =  (struct sway_container *) new_workspace->floating->items[0];
+
+	enum sway_container_layout layout =
+		layout_get_type(new_workspace) == L_HORIZ ? L_VERT : L_HORIZ;
+	int index = layout_insert_compute_index(new_workspace->tiling,
+		workspace_get_active(new_workspace),
+		layout_modifiers_get_insert(new_workspace));
+	struct sway_container *focus = NULL;
+	struct sway_container *old_parent = NULL, *new_parent = NULL;
+
+	for (int i = 0; i < selection->length; ++i) {
+		struct sway_container *con = selection->items[i];
+		struct sway_workspace *workspace = con->pending.workspace;
+		if (container_is_floating(con)) {
+			selection_move_floating(con, new_workspace);
+		} else if (!con->pending.parent) {
+			// Detaching a container of the workspace located before the
+			// insertion point moves the insertion point.
+			int old_index = list_find(new_workspace->tiling, con);
+			if (old_index >= 0 && old_index < index) {
+				--index;
 			}
-			struct sway_view *view = container_get_active_view(focus);
-			seat_set_focus_container(seat, view->container);
+			container_detach(con);
+			transpose_for_workspace(con, workspace, new_workspace);
+			workspace_insert_tiling_direct(new_workspace, con, index++);
+		} else if (con->pending.parent != old_parent) {
+			old_parent = move_detach(con);
+			new_parent = layout_wrap_into_container(con, layout);
+			workspace_insert_tiling_direct(new_workspace, new_parent, index++);
 		} else {
-			switch_workspace(new_workspace);
+			move_detach(con);
+			container_add_child(new_parent, con);
 		}
-		seat_consider_warp_to_focus(seat);
+		if (!focus && !container_is_floating(con)) {
+			focus = con;
+		}
+		selection_moved(con, NULL);
+		container_for_each_child(con, selection_moved, NULL);
+
+		if (workspace && workspace != new_workspace) {
+			// The old workspace may be empty
+			workspace_consider_destroy(workspace);
+			if (!workspace->node.destroying) {
+				layout_maximize_if_single(workspace);
+				arrange_workspace(workspace);
+				workspace_detect_urgent(workspace);
+			}
+		}
 	}
-	return changed;
+	if (!focus) {
+		focus = selection->items[0];
+	}
+	list_free(selection);
+
+	layout_maximize_if_single(new_workspace);
+	arrange_workspace(new_workspace);
+	workspace_detect_urgent(new_workspace);
+
+	// Set focus
+	if (layout_modifiers_get_focus(new_workspace)) {
+		struct sway_view *view = container_get_active_view(focus);
+		seat_set_focus_container(seat, view ? view->container : focus);
+		seat_consider_warp_to_focus(seat);
+	} else {
+		// Needed if the workspace was empty
+		switch_workspace(new_workspace);
+	}
+	return true;
 }
 
 bool layout_selection_enabled(struct sway_container *container) {
-	if (container->selected) {
-		return true;
-	}
-	if (container->pending.parent && container->pending.parent->selected) {
-		return true;
+	for (; container; container = container->pending.parent) {
+		if (container->selected) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -3872,46 +3690,21 @@ void layout_selection_set(struct sway_container *container, bool selected) {
 	node_set_dirty(&container->node);
 }
 
+static void selection_trailmark(struct sway_container *container, void *data) {
+	if (container->view && layout_selection_enabled(container)) {
+		layout_trailmark_toggle(container->view);
+	}
+}
+
 void layout_selection_to_trail() {
 	layout_trail_new();
 	for (int o = 0; o < root->outputs->length; ++o) {
 		struct sway_output *output = root->outputs->items[o];
-		for (int w = 0; w < output->current.workspaces->length; ++w) {
-			struct sway_workspace *workspace = output->current.workspaces->items[w];
-			for (int i = 0; i < workspace->floating->length; ++i) {
-				struct sway_container *con = workspace->floating->items[i];
-				bool selected = con->selected;
-				if (con->view && con->selected) {
-					con->selected = false;
-					layout_trailmark_toggle(con->view);
-				}
-				if (con->pending.children) {
-					for (int j = 0; j < con->pending.children->length; ++j) {
-						struct sway_container *child = con->pending.children->items[j];
-						if (child->view && (child->selected || selected)) {
-							child->selected = false;
-							layout_trailmark_toggle(child->view);
-						}
-					}
-				}
-			}
-			for (int i = 0; i < workspace->tiling->length; ++i) {
-				struct sway_container *con = workspace->tiling->items[i];
-				bool selected = false;
-				if (con->selected) {
-					con->selected = false;
-					selected = true;
-				}
-				if (con->pending.children) {
-					for (int j = 0; j < con->pending.children->length; ++j) {
-						struct sway_container *child = con->pending.children->items[j];
-						if (child->view && (child->selected || selected)) {
-							child->selected = false;
-							layout_trailmark_toggle(child->view);
-						}
-					}
-				}
-			}
+		for (int w = 0; w < output->workspaces->length; ++w) {
+			struct sway_workspace *workspace = output->workspaces->items[w];
+			bool selected = false;
+			workspace_for_each_container(workspace, selection_trailmark, NULL);
+			workspace_for_each_container(workspace, selection_clear, &selected);
 		}
 	}
 	if (layout_trails_active_length() == 0) {
@@ -4171,6 +3964,9 @@ static void pop_sizes(struct sway_container *container) {
 		container->pending.width = container->toggle_size.width;
 		container->pending.height = container->toggle_size.height;
 	}
+	if (layout_container_is_split(container->pending.parent)) {
+		return;
+	}
 	container->width_fraction = container->toggle_size.saved_width_fraction;
 	container->height_fraction = container->toggle_size.saved_height_fraction;
 	fit_arrange_fractions(container, AXIS_HORIZONTAL);
@@ -4188,6 +3984,11 @@ static void set_sizes(struct sway_container *container, double width_fraction,
 			container->pending.y = workspace->y + 0.5 * (workspace->height - container->pending.height);
 		}
 	}
+	if (layout_container_is_split(container->pending.parent)) {
+		container->toggle_size.toggled_width_fraction = width_fraction;
+		container->toggle_size.toggled_height_fraction = height_fraction;
+		return;
+	}
 	container->width_fraction = width_fraction;
 	container->height_fraction = height_fraction;
 }
@@ -4203,15 +4004,21 @@ static void apply_container_sizes(struct sway_container *container,
 		return;
 	}
 	const enum sway_toggle_size mode = layout_toggle_size_mode(workspace);
-	bool single = container->pending.parent ?
-		container->pending.parent->toggle_size.single : container->toggle_size.single;
+	bool single = !layout_container_is_split(container->pending.parent) &&
+		container_toplevel_ancestor(container)->toggle_size.single;
+
+	enum sway_toggle_size_state state = container->toggle_size.state;
 
 	if (op == OPERATION_RESIZE && mode == TOGGLE_SIZE_NONE && !single) {
 		set_sizes(container, new_width, new_height);
+		if (state == TOGGLE_STATE_TOGGLED || state == TOGGLE_STATE_TOGGLED_FORCED) {
+			// Toggled with "toggle_size this", the resize overrides the size
+			// saved when toggling, and disables toggle_size this mode
+			container->toggle_size.state = TOGGLE_STATE_NONE;
+		}
 		return;
 	}
 
-	enum sway_toggle_size_state state = container->toggle_size.state;
 	enum sway_toggle_size_state ns;
 	switch (mode) {
 	case TOGGLE_SIZE_NONE:
@@ -4476,26 +4283,64 @@ static void apply_container_sizes(struct sway_container *container,
 	container->toggle_size.state = ns;
 }
 
-static void apply_container_and_parent_sizes(struct sway_container *container,
+// The top level of `container`, and its child that holds the container
+static void apply_column_and_child_sizes(struct sway_container *container,
 		double width_fraction, double height_fraction, enum sway_operation op) {
-	if (container == NULL) {
-		return;
+	apply_container_sizes(container_toplevel_ancestor(container),
+		width_fraction, height_fraction, op);
+	struct sway_container *child = layout_container_get_toplevel_child(container);
+	if (child) {
+		apply_container_sizes(child, width_fraction, height_fraction, op);
 	}
-	if (container->pending.parent) {
-		apply_container_sizes(container->pending.parent, width_fraction, height_fraction, op);
-	}
-	apply_container_sizes(container, width_fraction, height_fraction, op);
 }
 
-static void apply_container_and_children_sizes(struct sway_container *container,
+static void apply_container_and_parent_sizes(struct sway_container *container,
 		double width_fraction, double height_fraction, enum sway_operation op) {
-	apply_container_sizes(container, width_fraction, height_fraction, op);
-	if (!container->pending.children) {
+	if (container == NULL || !container->pending.workspace) {
 		return;
 	}
-	for (int i = 0; i < container->pending.children->length; ++i) {
-		struct sway_container *child = container->pending.children->items[i];
-		apply_container_sizes(child, width_fraction, height_fraction, op);
+	if (op == OPERATION_TOGGLE || layout_toggle_size_mode(
+			container->pending.workspace) != TOGGLE_SIZE_NONE) {
+		toggle_targets_apply(container, width_fraction, height_fraction, op);
+	} else {
+		apply_column_and_child_sizes(container, width_fraction, height_fraction, op);
+	}
+}
+
+static void toggle_size_clear_resized(struct sway_container *container,
+		void *data) {
+	if (container->toggle_size.state == TOGGLE_STATE_NONE_FORCED) {
+		container->toggle_size.state = TOGGLE_STATE_NONE;
+	}
+}
+
+// A container resized while a toggle_size mode is on keeps its size as long
+// as the mode lasts. Call when turning a mode on or off: the sizes stay, but
+// the containers are affected by the next mode like any other.
+static void toggle_size_clear_resized_workspace(struct sway_workspace *workspace) {
+	workspace_for_each_container(workspace, toggle_size_clear_resized, NULL);
+}
+
+// Turning a mode on applies its fractions to containers toggled manually
+// (toggle_size this) too. They keep the sizes they saved then.
+static void toggle_size_mode_override(struct sway_container *container,
+		double width_fraction, double height_fraction) {
+	if (container && container->toggle_size.state == TOGGLE_STATE_TOGGLED_FORCED) {
+		set_sizes(container, width_fraction, height_fraction);
+		container->toggle_size.state = TOGGLE_STATE_TOGGLED;
+	}
+}
+
+// The `toggle_size all` toggles the size of every window
+static void toggle_mode_apply(struct sway_container *container, void *data) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	const double width = layout_toggle_size_width_fraction(workspace);
+	const double height = layout_toggle_size_height_fraction(workspace);
+	if (layout_toggle_size_mode(workspace) == TOGGLE_SIZE_NONE) {
+		apply_container_sizes(container, width, height, OPERATION_FOCUS);
+	} else if (container->view) {
+		toggle_targets_override(container, width, height);
+		toggle_targets_apply(container, width, height, OPERATION_FOCUS);
 	}
 }
 
@@ -4511,14 +4356,22 @@ void layout_toggle_size(struct sway_workspace *workspace,
 	workspace->layout.toggle_size.width = width_fraction;
 	workspace->layout.toggle_size.height = height_fraction;
 
+	if (mode != TOGGLE_SIZE_NONE) {
+		toggle_size_clear_resized_workspace(workspace);
+	}
 	if (mode == TOGGLE_SIZE_ACTIVE) {
+		if (container && container->pending.workspace) {
+			toggle_targets_override(container, width_fraction, height_fraction);
+		}
 		apply_container_and_parent_sizes(container, width_fraction, height_fraction, OPERATION_FOCUS);
-		fit_arrange_fractions_with_parent(container);
 	} else {
 		for (int i = 0; i < workspace->tiling->length; ++i) {
-			struct sway_container *con = workspace->tiling->items[i];
-			apply_container_and_children_sizes(con, width_fraction, height_fraction, OPERATION_FOCUS);
+			toggle_mode_apply(workspace->tiling->items[i], NULL);
+			container_for_each_child(workspace->tiling->items[i], toggle_mode_apply, NULL);
 		}
+	}
+	if (mode == TOGGLE_SIZE_NONE) {
+		toggle_size_clear_resized_workspace(workspace);
 	}
 	arrange_workspace(workspace);
 	node_set_dirty(&workspace->node);
@@ -4528,13 +4381,17 @@ void layout_tiling_resize_callback(struct sway_container *container) {
 	apply_container_sizes(container, container->width_fraction,
 		container->height_fraction, OPERATION_RESIZE);
 
-	if (!container->pending.parent) {
+	struct sway_container *parent = container->pending.parent;
+	if (!parent) {
 		// If it is a top level container, propagate
 		for (int i = 0; i < container->pending.children->length; ++i) {
 			struct sway_container *child = container->pending.children->items[i];
 			apply_container_sizes(child, child->width_fraction,
 				child->height_fraction, OPERATION_RESIZE);
 		}
+	} else if (!parent->toggle_size.single) {
+		apply_container_sizes(parent, parent->width_fraction,
+			parent->height_fraction, OPERATION_RESIZE);
 	}
 
 	// TODO: add a Lua callback
@@ -4625,31 +4482,31 @@ void layout_toggle_size_change_focus(struct sway_node *last_focus,
 
 void layout_toggle_size_container(struct sway_container *container,
 		double width_fraction, double height_fraction) {
-	if (container->pending.parent) {
-		apply_container_sizes(container->pending.parent, width_fraction, height_fraction, OPERATION_TOGGLE);
-		node_set_dirty(&container->pending.parent->node);
-	}
-	apply_container_sizes(container, width_fraction, height_fraction, OPERATION_TOGGLE);
-	fit_arrange_fractions_with_parent(container);
 	struct sway_workspace *workspace = container->pending.workspace;
+	if (!workspace) {
+		return;
+	}
+	apply_container_and_parent_sizes(container, width_fraction, height_fraction, OPERATION_TOGGLE);
 	arrange_workspace(workspace);
 	node_set_dirty(&container->node);
 	node_set_dirty(&workspace->node);
 }
 
 static void get_visible_from_active(enum sway_container_layout layout,
-		list_t *children, int active_idx, int *from, int *to, float scale) {
+		list_t *children, int active_idx, int *from, int *to) {
 	struct sway_container *active = children->items[active_idx];
 	struct sway_workspace *workspace = active->pending.workspace;
+	struct wlr_fbox vp;
+	layout_workspace_box(workspace, &vp);
 	if (layout == L_HORIZ) {
 		double offset = active->pending.x;
 		for (int i = active_idx; i < children->length; ++i) {
 			struct sway_container *con = children->items[i];
 			double x0 = offset;
-			double x1 = offset + scale * con->pending.width;
-			if ((x0 >= workspace->x && x0 < workspace->x + workspace->width) ||
-				(x1 >= workspace->x && x1 < workspace->x + workspace->width) ||
-				(x0 < workspace->x && x1 >= workspace->x + workspace->width)) {
+			double x1 = offset + con->pending.width;
+			if ((x0 >= vp.x && x0 < vp.x + vp.width) ||
+				(x1 >= vp.x && x1 < vp.x + vp.width) ||
+				(x0 < vp.x && x1 >= vp.x + vp.width)) {
 				if (from && i < *from) {
 					*from = i;
 				}
@@ -4657,17 +4514,17 @@ static void get_visible_from_active(enum sway_container_layout layout,
 					*to = i;
 				}
 			}
-			offset = x1 + scale * 2.0 * workspace->gaps_inner;
+			offset = x1 + 2.0 * workspace->gaps_inner;
 		}
 	} else {
 		double offset = active->pending.y;
 		for (int i = active_idx; i < children->length; ++i) {
 			struct sway_container *con = children->items[i];
 			double y0 = offset;
-			double y1 = offset + scale * con->pending.height;
-			if ((y0 >= workspace->y && y0 < workspace->y + workspace->height) ||
-				(y1 >= workspace->y && y1 < workspace->y + workspace->height) ||
-				(y0 < workspace->y && y1 >= workspace->y + workspace->height)) {
+			double y1 = offset + con->pending.height;
+			if ((y0 >= vp.y && y0 < vp.y + vp.height) ||
+				(y1 >= vp.y && y1 < vp.y + vp.height) ||
+				(y0 < vp.y && y1 >= vp.y + vp.height)) {
 				if (from && i < *from) {
 					*from = i;
 				}
@@ -4675,24 +4532,26 @@ static void get_visible_from_active(enum sway_container_layout layout,
 					*to = i;
 				}
 			}
-			offset = y1 + scale * 2.0 * workspace->gaps_inner;
+			offset = y1 + 2.0 * workspace->gaps_inner;
 		}
 	}
 }
 
 static void get_visible_to_active(enum sway_container_layout layout,
-		list_t *children, int active_idx, int *from, int *to, float scale) {
+		list_t *children, int active_idx, int *from, int *to) {
 	struct sway_container *active = children->items[active_idx];
 	struct sway_workspace *workspace = active->pending.workspace;
+	struct wlr_fbox vp;
+	layout_workspace_box(workspace, &vp);
 	if (layout == L_HORIZ) {
-		double offset = active->pending.x - scale * 2.0 * workspace->gaps_inner;
+		double offset = active->pending.x - 2.0 * workspace->gaps_inner;
 		for (int i = active_idx - 1; i >= 0; i--) {
 			struct sway_container *con = children->items[i];
 			double x1 = offset;
-			double x0 = offset - scale * con->pending.width;
-			if ((x0 >= workspace->x && x0 < workspace->x + workspace->width) ||
-				(x1 >= workspace->x && x1 < workspace->x + workspace->width) ||
-				(x0 < workspace->x && x1 >= workspace->x + workspace->width)) {
+			double x0 = offset - con->pending.width;
+			if ((x0 >= vp.x && x0 < vp.x + vp.width) ||
+				(x1 >= vp.x && x1 < vp.x + vp.width) ||
+				(x0 < vp.x && x1 >= vp.x + vp.width)) {
 				if (from && i < *from) {
 					*from = i;
 				}
@@ -4700,17 +4559,17 @@ static void get_visible_to_active(enum sway_container_layout layout,
 					*to = i;
 				}
 			}
-			offset = x0 - scale * 2.0 * workspace->gaps_inner;
+			offset = x0 - 2.0 * workspace->gaps_inner;
 		}
 	} else {
-		double offset = active->pending.y - scale * 2.0 * workspace->gaps_inner;
+		double offset = active->pending.y - 2.0 * workspace->gaps_inner;
 		for (int i = active_idx - 1; i >= 0; i--) {
 			struct sway_container *con = children->items[i];
 			double y1 = offset;
-			double y0 = offset - scale * con->pending.height;
-			if ((y0 >= workspace->y && y0 < workspace->y + workspace->height) ||
-				(y1 >= workspace->y && y1 < workspace->y + workspace->height) ||
-				(y0 < workspace->y && y1 >= workspace->y + workspace->height)) {
+			double y0 = offset - con->pending.height;
+			if ((y0 >= vp.y && y0 < vp.y + vp.height) ||
+				(y1 >= vp.y && y1 < vp.y + vp.height) ||
+				(y0 < vp.y && y1 >= vp.y + vp.height)) {
 				if (from && i < *from) {
 					*from = i;
 				}
@@ -4718,49 +4577,51 @@ static void get_visible_to_active(enum sway_container_layout layout,
 					*to = i;
 				}
 			}
-			offset = y0 - scale * 2.0 * workspace->gaps_inner;
+			offset = y0 - 2.0 * workspace->gaps_inner;
 		}
 	}
 }
 
-static void get_visible(enum sway_container_layout layout, list_t *children, int active_idx, int *from, int *to, float scale) {
+static void get_visible(enum sway_container_layout layout, list_t *children, int active_idx, int *from, int *to) {
 	*from = children->length;
 	*to = -1;
-	get_visible_from_active(layout, children, active_idx, from, to, scale);
-	get_visible_to_active(layout, children, active_idx, from, to, scale);
+	get_visible_from_active(layout, children, active_idx, from, to);
+	get_visible_to_active(layout, children, active_idx, from, to);
 }
 
 // Set from position. It needs to be set by setting active so from
-// is at the edge. And positions are scaled.
+// is at the edge of the part of the layout shown on screen.
 void set_from_position(struct sway_workspace *workspace, enum sway_container_layout layout,
-		list_t *children, float scale, int from, int active_idx, int gap) {
+		list_t *children, int from, int active_idx, int gap) {
+	struct wlr_fbox vp;
+	layout_workspace_box(workspace, &vp);
 	if (layout == L_HORIZ) {
-		double offset = workspace->x + scale * gap;
+		double offset = vp.x + gap;
 		if (from <= active_idx) {
 			for (int i = from; i <= active_idx; ++i) {
 				struct sway_container *con = children->items[i];
 				con->pending.x = offset;
-				offset += scale * (con->pending.width + 2.0 * gap);
+				offset += con->pending.width + 2.0 * gap;
 			}
 		} else {
 			for (int i = from - 1; i >= active_idx; i--) {
 				struct sway_container *con = children->items[i];
-				offset -= scale * (con->pending.width + 2.0 * gap);
+				offset -= con->pending.width + 2.0 * gap;
 				con->pending.x = offset;
 			}
 		}
 	} else {
-		double offset = workspace->y + scale * gap;
+		double offset = vp.y + gap;
 		if (from <= active_idx) {
 			for (int i = from; i <= active_idx; ++i) {
 				struct sway_container *con = children->items[i];
 				con->pending.y = offset;
-				offset += scale * (con->pending.height + 2.0 * gap);
+				offset += con->pending.height + 2.0 * gap;
 			}
 		} else {
 			for (int i = from - 1; i >= active_idx; i--) {
 				struct sway_container *con = children->items[i];
-				offset -= scale * (con->pending.height + 2.0 * gap);
+				offset -= con->pending.height + 2.0 * gap;
 				con->pending.y = offset;
 			}
 		}
@@ -4773,7 +4634,6 @@ static void fit_size_workspace(struct sway_workspace *workspace, enum sway_layou
 	}
 	int from, to;
 	int active_idx = max(list_find(workspace->tiling, workspace->current.focused_inactive_child), 0);
-	float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
 	enum sway_container_layout layout = layout_get_type(workspace);
 
 	switch (fit) {
@@ -4781,7 +4641,7 @@ static void fit_size_workspace(struct sway_workspace *workspace, enum sway_layou
 		from = to = active_idx;
 		break;
 	case FIT_VISIBLE:
-		get_visible(layout, workspace->tiling, active_idx, &from, &to, scale);
+		get_visible(layout, workspace->tiling, active_idx, &from, &to);
 		break;
 	case FIT_ALL:
 		from = 0;
@@ -4846,7 +4706,7 @@ static void fit_size_workspace(struct sway_workspace *workspace, enum sway_layou
 			}
 		}
 	}
-	set_from_position(workspace, layout, workspace->tiling, scale, from, active_idx, workspace->gaps_inner);
+	set_from_position(workspace, layout, workspace->tiling, from, active_idx, workspace->gaps_inner);
 	
 	arrange_workspace(workspace);
 
@@ -4864,7 +4724,6 @@ static void fit_size_container(struct sway_container *container, enum sway_layou
 	int from, to;
 	int active_idx = max(list_find(children, container->current.focused_inactive_child), 0);
 	struct sway_workspace * workspace = container->pending.workspace;
-	float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
 	enum sway_container_layout layout = container->pending.layout;
 	
 	switch (fit) {
@@ -4872,7 +4731,7 @@ static void fit_size_container(struct sway_container *container, enum sway_layou
 		from = to = active_idx;
 		break;
 	case FIT_VISIBLE:
-		get_visible(layout, children, active_idx, &from, &to, scale);
+		get_visible(layout, children, active_idx, &from, &to);
 		break;
 	case FIT_ALL:
 		from = 0;
@@ -4937,7 +4796,7 @@ static void fit_size_container(struct sway_container *container, enum sway_layou
 			}
 		}
 	}
-	set_from_position(workspace, layout, children, scale, from, active_idx, workspace->gaps_inner);
+	set_from_position(workspace, layout, children, from, active_idx, workspace->gaps_inner);
 	
 	arrange_container(container);
 
@@ -4951,7 +4810,7 @@ void layout_fit_size_workspace(struct sway_workspace *workspace,
 		return;
 	}
 	fit_size_workspace(workspace, fit, equal);
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 
 	return;
 }
@@ -4966,8 +4825,12 @@ void layout_fit_size_container(struct sway_container *container,
 	if (!workspace || layout_overview_mode(workspace) != OVERVIEW_DISABLED) {
 		return;
 	}
-	fit_size_container(container->pending.parent ? container->pending.parent : container, fit, equal);
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	struct sway_container *column = container_toplevel_ancestor(container);
+	if (column->view) {
+		return;
+	}
+	fit_size_container(column, fit, equal);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 
 	return;
 }
@@ -4988,6 +4851,10 @@ static void container_set_axis_fraction(struct sway_container *container,
 	} else {
 		container->height_fraction = fraction;
 	}
+}
+
+static enum sway_layout_axis container_axis(struct sway_container *container) {
+	return container->pending.layout == L_HORIZ ? AXIS_HORIZONTAL : AXIS_VERTICAL;
 }
 
 // Returns the containers that share the viewport with `container` along `axis`
@@ -5031,7 +4898,9 @@ static void fit_arrange_fractions(struct sway_container *container,
 		return;
 	}
 	struct sway_workspace *workspace = container->pending.workspace;
-	if (layout_modifiers_get_fit(workspace) == FIT_NONE) {
+	// No need to run for split containers
+	if (layout_modifiers_get_fit(workspace) == FIT_NONE ||
+			layout_container_is_split(container->pending.parent)) {
 		return;
 	}
 	list_t *children = fit_get_siblings(container, axis);
@@ -5083,10 +4952,879 @@ static void fit_arrange_fractions_with_parent(struct sway_container *container) 
 	if (!container) {
 		return;
 	}
-	if (container->pending.parent) {
-		fit_arrange_fractions(container->pending.parent, AXIS_HORIZONTAL);
-		fit_arrange_fractions(container->pending.parent, AXIS_VERTICAL);
+	struct sway_container *column = container_toplevel_ancestor(container);
+	struct sway_container *child = layout_container_get_toplevel_child(container);
+	fit_arrange_fractions(column, AXIS_HORIZONTAL);
+	fit_arrange_fractions(column, AXIS_VERTICAL);
+	if (child) {
+		fit_arrange_fractions(child, AXIS_HORIZONTAL);
+		fit_arrange_fractions(child, AXIS_VERTICAL);
 	}
-	fit_arrange_fractions(container, AXIS_HORIZONTAL);
-	fit_arrange_fractions(container, AXIS_VERTICAL);
+}
+
+// Sizes
+//
+// The fractions of a container are relative to the workspace size
+
+// Is the fraction given by the parent?
+static bool container_owns_size(struct sway_container *container,
+		enum sway_layout_axis axis) {
+	struct sway_container *parent = container->pending.parent;
+	return !parent ||
+		(container_axis(parent) == axis && layout_container_is_toplevel(parent));
+}
+
+// The fraction of the workspace the children of a split take along `axis`
+static double split_fraction(struct sway_container *parent,
+		enum sway_layout_axis axis) {
+	double total = 0.0;
+	for (int i = 0; i < parent->pending.children->length; ++i) {
+		total += container_axis_fraction(parent->pending.children->items[i], axis);
+	}
+	return total;
+}
+
+// The ancestor container that resizes when `container` is resized along `axis`
+static struct sway_container *resize_target(struct sway_container *container,
+		enum sway_layout_axis axis) {
+	for (struct sway_container *con = container; con; con = con->pending.parent) {
+		if (container_owns_size(con, axis)) {
+			const bool resizes = con == container ||
+				container_alone_in(container, con) ||
+				(container->pending.parent == con && layout_container_is_toplevel(con));
+			return resizes ? con : NULL;
+		}
+		struct sway_container *parent = con->pending.parent;
+		if (container_axis(parent) == axis && parent->pending.children->length > 1) {
+			return con;
+		}
+	}
+	return NULL;
+}
+
+double layout_resize_get_fraction(struct sway_container *container,
+		enum sway_layout_axis axis, double *size) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	struct sway_container *target = workspace ? resize_target(container, axis) : NULL;
+	if (!target) {
+		return -1.0;
+	}
+	const double total = container_owns_size(target, axis) ? 1.0 :
+		split_fraction(target->pending.parent, axis);
+	*size = total * (axis & AXIS_HORIZONTAL ? workspace->width : workspace->height);
+	return total > 0.0 ? container_axis_fraction(target, axis) / total : 0.0;
+}
+
+// Set the share of `container` in its split along `axis`. None of its children
+// gets smaller than MIN_SANE_W (or MIN_SANE_H), unless it already was, and the
+// siblings of the container shrink or grow proportionally.
+// Returns whether anything changed
+static bool split_set_share(struct sway_container *container,
+		enum sway_layout_axis axis, double share) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	list_t *children = container->pending.parent->pending.children;
+	const double size = axis & AXIS_HORIZONTAL ? workspace->width : workspace->height;
+	const double total = split_fraction(container->pending.parent, axis);
+	if (size <= 0.0 || total <= 0.0) {
+		return false;
+	}
+	// The smallest fraction of the workspace for a child, and for its siblings
+	const double min = ((axis & AXIS_HORIZONTAL ? MIN_SANE_W : MIN_SANE_H) +
+		2.0 * workspace->gaps_inner) / size;
+	double floors = 0.0;
+	for (int i = 0; i < children->length; ++i) {
+		if (children->items[i] != container) {
+			floors += fmin(container_axis_fraction(children->items[i], axis), min);
+		}
+	}
+	// Its limits, unless it is already beyond them
+	const double current = container_axis_fraction(container, axis);
+	double fraction = share * total;
+	if (fraction > current) {
+		fraction = fmin(fraction, fmax(total - floors, current));
+	} else {
+		fraction = fmax(fraction, fmin(min, current));
+	}
+	if (fabs(fraction - current) < 1e-6 * total) {
+		return false;
+	}
+	// The rest for its siblings, in proportion, but not below their floors.
+	// Those that would be, stay at them, and the others share what is left
+	double scale = (total - fraction) / (total - current);
+	for (int pass = 0; pass < children->length; ++pass) {
+		double rest = total - fraction, free = 0.0;
+		for (int i = 0; i < children->length; ++i) {
+			const double f = container_axis_fraction(children->items[i], axis);
+			if (children->items[i] == container) {
+				continue;
+			} else if (f * scale < fmin(f, min)) {
+				rest -= fmin(f, min);
+			} else {
+				free += f;
+			}
+		}
+		const double next = free > 0.0 ? rest / free : 0.0;
+		if (next >= scale) {
+			break;
+		}
+		scale = next;
+	}
+	for (int i = 0; i < children->length; ++i) {
+		const double f = container_axis_fraction(children->items[i], axis);
+		container_set_axis_fraction(children->items[i], axis,
+			children->items[i] == container ? fraction : fmax(f * scale, fmin(f, min)));
+	}
+	return true;
+}
+
+bool layout_resize_set_fraction(struct sway_container *container,
+		enum sway_layout_axis axis, double fraction) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	struct sway_container *target = workspace ? resize_target(container, axis) : NULL;
+	if (!target) {
+		return false;
+	}
+	bool changed;
+	if (container_owns_size(target, axis)) {
+		const double old = container_axis_fraction(target, axis);
+		layout_fit_set_fraction(target, axis, fraction);
+		changed = fabs(container_axis_fraction(target, axis) - old) > 1e-9;
+		if (layout_container_is_toplevel(target) && container_axis(target) != axis) {
+			for (int i = 0; i < target->pending.children->length; ++i) {
+				container_set_axis_fraction(target->pending.children->items[i], axis,
+					container_axis_fraction(target, axis));
+			}
+		}
+	} else {
+		changed = split_set_share(target, axis, fraction);
+	}
+	if (changed) {
+		// A resize overrides the sizes toggle_size saved
+		layout_tiling_resize_callback(target);
+	}
+	return changed;
+}
+
+static bool toggle_size_toggled(struct sway_container *container) {
+	return container->toggle_size.state == TOGGLE_STATE_TOGGLED ||
+		container->toggle_size.state == TOGGLE_STATE_TOGGLED_FORCED;
+}
+
+struct toggle_target {
+	struct sway_container *container;
+	double width, height;
+};
+
+// The containers toggle_size sizes for `container`, with their sizes. A top
+// level or a child of a split gets the size itself (the split grows to contain it,
+// its siblings keeping their sizes, like with full screen layout).
+// Returns how many there are
+static int toggle_targets(struct sway_container *container, double width,
+		double height, struct toggle_target targets[static 2]) {
+	struct sway_container *column = container->pending.parent;
+	if (!column || layout_container_is_split(column)) {
+		targets[0] = (struct toggle_target){ container, width, height };
+		return 1;
+	}
+	const bool vertical = column->pending.layout == L_VERT;
+	targets[0] = (struct toggle_target){ vertical ? column : container, width,
+		vertical ? column->height_fraction : container->height_fraction };
+	targets[1] = (struct toggle_target){ vertical ? container : column,
+		vertical ? container->width_fraction : column->width_fraction, height };
+	return 2;
+}
+
+// Toggle the size of the container (see toggle_targets()). Toggling back
+// restores every size
+static void toggle_targets_apply(struct sway_container *container, double width,
+		double height, enum sway_operation op) {
+	const bool pop = op == OPERATION_TOGGLE && toggle_size_toggled(container);
+	struct toggle_target targets[2];
+	const int count = toggle_targets(container, width, height, targets);
+	for (int i = 0; i < count; ++i) {
+		if (!pop || toggle_size_toggled(targets[i].container)) {
+			apply_container_sizes(targets[i].container, targets[i].width,
+				targets[i].height, op);
+		}
+	}
+	for (int i = 0; i < count; ++i) {
+		fit_arrange_fractions(targets[i].container, AXIS_HORIZONTAL);
+		fit_arrange_fractions(targets[i].container, AXIS_VERTICAL);
+	}
+}
+
+// Turning a mode on applies its fractions to the containers that were toggled
+// manually too
+static void toggle_targets_override(struct sway_container *container,
+		double width, double height) {
+	struct toggle_target targets[2];
+	const int count = toggle_targets(container, width, height, targets);
+	for (int i = 0; i < count; ++i) {
+		toggle_size_mode_override(targets[i].container, targets[i].width,
+			targets[i].height);
+	}
+}
+
+// Layout Coordinate Transforms
+
+// The camera anchor is the center of the output
+static void transform_anchor(struct sway_workspace *workspace, double *ax, double *ay) {
+	struct wlr_box *area = workspace_get_output_area(workspace);
+	if (area) {
+		*ax = area->x + 0.5 * area->width;
+		*ay = area->y + 0.5 * area->height;
+	} else if (workspace->output) {
+		*ax = workspace->output->lx + 0.5 * workspace->output->width;
+		*ay = workspace->output->ly + 0.5 * workspace->output->height;
+	} else {
+		*ax = *ay = 0.0;
+	}
+}
+
+double layout_transform_workspace_scale(struct sway_workspace *workspace,
+		bool animated) {
+	const double scale = animated ? workspace->animation.s.value :
+		layout_scale_get(workspace);
+	return scale > 0.0 ? scale : 1.0;
+}
+
+// Full screen containers are placed directly in global coordinates
+static bool container_transformed(struct sway_container *container) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	return workspace && workspace->output &&
+		!container_is_fullscreen_or_child(container);
+}
+
+double layout_transform_container_scale(struct sway_container *container,
+		bool animated) {
+	if (!container_transformed(container)) {
+		return 1.0;
+	}
+	return layout_transform_workspace_scale(container->pending.workspace, animated);
+}
+
+// The workspace transform scales around the anchor.The viewport pan is not
+// part of it Tiling windows are always arranged with no pan, with the pan
+// translating the full layer at render time
+void layout_transform_workspace_get(struct sway_workspace *workspace,
+		bool animated, struct sway_layout_transform *transform) {
+	const double scale = layout_transform_workspace_scale(workspace, animated);
+	double ax, ay;
+	transform_anchor(workspace, &ax, &ay);
+	// The camera center C is the layout point shown at the anchor
+	const double cx = ax, cy = ay;
+	// global = A + scale * (layout - C)
+	transform->scale = scale;
+	transform->x = ax - scale * cx;
+	transform->y = ay - scale * cy;
+}
+
+// Sticky and scratchpad containers are stuck to the screen, each one with its own pan
+static bool container_stuck_to_screen(struct sway_container *container) {
+	return container_is_sticky_or_child(container) ||
+		container_toplevel_ancestor(container)->scratchpad;
+}
+
+bool layout_container_pans(struct sway_container *container) {
+	return container->pending.workspace && container_transformed(container) &&
+		!container_stuck_to_screen(container);
+}
+
+// The transform the container would have in `workspace`
+static void layout_transform_container_in_workspace(struct sway_container *container,
+		struct sway_workspace *workspace, bool animated,
+		struct sway_layout_transform *transform) {
+	layout_transform_workspace_get(workspace, animated, transform);
+	if (!container_stuck_to_screen(container)) {
+		// Translate by the viewport pan, which is in layout units:
+		//     global = A + scale * (layout + pan - C)
+		transform->x += transform->scale * (animated ?
+			workspace->animation.pan_x.value : workspace->pan.x);
+		transform->y += transform->scale * (animated ?
+			workspace->animation.pan_y.value : workspace->pan.y);
+	}
+}
+
+void layout_transform_container_get(struct sway_container *container,
+		bool animated, struct sway_layout_transform *transform) {
+	if (!container_transformed(container)) {
+		*transform = (struct sway_layout_transform){ .scale = 1.0 };
+		return;
+	}
+	layout_transform_container_in_workspace(container,
+		container->pending.workspace, animated, transform);
+}
+
+void layout_container_layout_to_screen(struct sway_container *container,
+		struct sway_workspace *workspace, bool animated, double *x, double *y) {
+	struct sway_layout_transform transform;
+	layout_transform_container_in_workspace(container, workspace, animated, &transform);
+	layout_transform_point(&transform, x, y);
+	layout_overview_workspaces_global_to_screen(workspace, x, y);
+}
+
+void layout_container_screen_to_layout(struct sway_container *container,
+		struct sway_workspace *workspace, bool animated, double *x, double *y) {
+	layout_overview_workspaces_screen_to_global(workspace, x, y);
+	struct sway_layout_transform transform;
+	layout_transform_container_in_workspace(container, workspace, animated, &transform);
+	layout_transform_point_inv(&transform, x, y);
+}
+
+static void workspace_global_box(struct sway_workspace *workspace,
+		struct wlr_fbox *box) {
+	*box = (struct wlr_fbox){
+		.x = workspace->x,
+		.y = workspace->y,
+		.width = workspace->width,
+		.height = workspace->height,
+	};
+}
+
+void layout_workspace_box(struct sway_workspace *workspace, struct wlr_fbox *box) {
+	struct sway_layout_transform transform;
+	layout_transform_workspace_get(workspace, false, &transform);
+	const double tiling_scale = workspace->layout.overview.tiling_scale;
+	if (layout_overview_mode(workspace) == OVERVIEW_ALL && tiling_scale > 0.0) {
+		// When in overview mode, the transform scale has already been computed,
+		// and it is tiling_scale, the scale at which tiling containers were arranged
+		double ax, ay;
+		transform_anchor(workspace, &ax, &ay);
+		transform.scale = tiling_scale;
+		transform.x = ax - tiling_scale * ax;
+		transform.y = ay - tiling_scale * ay;
+	}
+	workspace_global_box(workspace, box);
+	layout_transform_box_inv(&transform, box);
+}
+
+void layout_container_pan_get(struct sway_container *container,
+		struct sway_workspace *workspace, double *x, double *y) {
+	const bool pans = workspace && !container_stuck_to_screen(container);
+	*x = pans ? workspace->pan.x : 0.0;
+	*y = pans ? workspace->pan.y : 0.0;
+}
+
+void layout_floating_box_from_global(struct sway_container *container, struct wlr_fbox *box) {
+	double pan_x, pan_y;
+	layout_container_pan_get(container, container->pending.workspace, &pan_x, &pan_y);
+	box->x -= pan_x;
+	box->y -= pan_y;
+}
+
+void layout_viewport_box(struct sway_container *container,
+		struct wlr_fbox *box) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	if (!workspace) {
+		*box = (struct wlr_fbox){0};
+		return;
+	}
+	struct sway_layout_transform transform;
+	layout_transform_container_in_workspace(container, workspace, false, &transform);
+	workspace_global_box(workspace, box);
+	layout_transform_box_inv(&transform, box);
+}
+
+void layout_container_global_box(struct sway_container *container, bool animated,
+		struct wlr_fbox *box) {
+	if (!animated) {
+		box->x = container->pending.x;
+		box->y = container->pending.y;
+		box->width = container->pending.width;
+		box->height = container->pending.height;
+	} else {
+		box->x = container->animation.x.animating ?
+			container->animation.x.value : container->pending.x;
+		box->y = container->animation.y.animating ?
+			container->animation.y.value : container->pending.y;
+		box->width = container->animation.w.animating ?
+			container->animation.w.value : container->pending.width;
+		box->height = container->animation.h.animating ?
+			container->animation.h.value : container->pending.height;
+	}
+	struct sway_layout_transform transform;
+	layout_transform_container_get(container, animated, &transform);
+	layout_transform_box(&transform, box);
+}
+
+void layout_container_global_wlr_box(struct sway_container *container,
+		bool animated, struct wlr_box *box) {
+	struct wlr_fbox global;
+	layout_container_global_box(container, animated, &global);
+	// Round so adjacent boxes stay adjacent
+	box->x = round(global.x);
+	box->y = round(global.y);
+	box->width = round(global.x + global.width) - box->x;
+	box->height = round(global.y + global.height) - box->y;
+}
+
+bool layout_container_moving(struct sway_container *container) {
+	struct sway_workspace *workspace = container->pending.workspace;
+	if (workspace) {
+		if (workspace_is_panning(workspace) &&
+				!container_is_sticky_or_child(container)) {
+			return true;
+		}
+		if (workspace->animation.s.animating && container_transformed(container)) {
+			return true;
+		}
+		if ((workspace->animation.pan_x.animating ||
+				workspace->animation.pan_y.animating) &&
+				layout_container_pans(container)) {
+			return true;
+		}
+	}
+	for (; container; container = container->pending.parent) {
+		if (container->animation.x.animating || container->animation.y.animating ||
+				container->animation.w.animating || container->animation.h.animating) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Infinite canvas
+//
+// See layout.h. The viewport of a workspace is its camera over the canvas:
+// workspace->pan, which displaces what the workspace draws (see the
+// transforms above). Nothing here moves a container or changes the layout:
+// the viewport is what changes.
+
+bool layout_dragging(void) {
+	if (!server.input) {
+		return false;
+	}
+	struct sway_seat *seat;
+	wl_list_for_each(seat, &server.input->seats, link) {
+		if (seat->dragging || seat->dnd) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool layout_locked(struct sway_workspace *workspace) {
+	if (!workspace) {
+		return true;
+	}
+	const struct sway_scroller *layout = &workspace->layout;
+	return layout->locked && !layout->modifiers.infinite &&
+		!layout->modifiers.floating && !layout_dragging();
+}
+
+// A locked workspace has its viewport at home: there is no pan, and layout
+// coordinates are global coordinates if it is not scaled, as they were before
+// the infinite canvas. What the workspace draws depends on the lock either
+// way.
+static void locked_apply(struct sway_workspace *workspace) {
+	node_set_dirty(&workspace->node);
+	if (!layout_locked(workspace)) {
+		return;
+	}
+	workspace->pan.hold_focus = false;
+	// A scrolling gesture that began while it was not locked
+	if (server.input) {
+		struct sway_seat *seat;
+		wl_list_for_each(seat, &server.input->seats, link) {
+			if (seat->scroll_workspace == workspace) {
+				layout_scroll_cancel(seat);
+			}
+		}
+	}
+	if (layout_overview_mode(workspace) != OVERVIEW_DISABLED) {
+		// The overview has its own viewport. This is the one it goes back to
+		workspace->layout.overview.mem_pan_x = 0.0;
+		workspace->layout.overview.mem_pan_y = 0.0;
+	} else {
+		workspace->pan.x = workspace->pan.y = 0.0;
+	}
+}
+
+// The lock of the workspace may have changed
+static void locked_changed(struct sway_workspace *workspace, bool was_locked) {
+	if (layout_locked(workspace) != was_locked) {
+		// The layout does not depend on the lock: only the viewport may move
+		locked_apply(workspace);
+		ipc_event_scroller("locked", workspace);
+	}
+}
+
+void layout_locked_update(struct sway_workspace *workspace,
+		struct sway_container *focus) {
+	if (!workspace || !focus) {
+		return;
+	}
+	if (container_stuck_to_screen(focus)) {
+		// Sticky and scratchpad containers are floating, but they are not
+		// on the canvas: the lock stays as it was
+		return;
+	}
+	const bool locked = !container_is_floating_or_child(focus);
+	if (workspace->layout.locked == locked) {
+		return;
+	}
+	// The caller arranges the workspace
+	const bool was_locked = layout_locked(workspace);
+	workspace->layout.locked = locked;
+	locked_changed(workspace, was_locked);
+}
+
+void layout_locked_refresh(struct sway_container *container) {
+	struct sway_container *focus =
+		seat_get_focused_container(input_manager_current_seat());
+	if (focus && (focus == container || container_has_ancestor(focus, container))) {
+		layout_locked_update(container->pending.workspace, focus);
+	}
+}
+
+// The viewport is at home when it has no pan: make sure rounding errors do
+// not keep it away
+#define PAN_HOME_EPSILON 0.001
+
+// Pan the viewport of the workspace by (dx, dy) in layout units. Positive
+// values move its content right and down on screen.
+static void layout_pan(struct sway_workspace *workspace, double dx, double dy) {
+	if (dx == 0.0 && dy == 0.0) {
+		return;
+	}
+	workspace->pan.x += dx;
+	workspace->pan.y += dy;
+	if (fabs(workspace->pan.x) < PAN_HOME_EPSILON) {
+		workspace->pan.x = 0.0;
+	}
+	if (fabs(workspace->pan.y) < PAN_HOME_EPSILON) {
+		workspace->pan.y = 0.0;
+	}
+	// The transaction animates the viewport to its new position
+	node_set_dirty(&workspace->node);
+}
+
+// How much to pan so [pos, pos + size] is inside [vp, vp + vp_size]
+static double show_axis(double vp, double vp_size, double pos, double size) {
+	// Sizes come from layout fractions: one pixel is not worth a pan
+	const double margin = 1.0;
+	const bool before = pos < vp - margin;
+	const bool after = pos + size > vp + vp_size + margin;
+	if (before && after) {
+		// It covers the viewport: there is no better position
+		return 0.0;
+	}
+	if (size > vp_size) {
+		// It does not fit. Show its beginning if it is not in view
+		return before || pos > vp + margin ? vp - pos : 0.0;
+	}
+	if (before) {
+		return vp - pos;
+	}
+	if (after) {
+		return vp + vp_size - (pos + size);
+	}
+	return 0.0;
+}
+
+void layout_show_container(struct sway_container *container) {
+	struct sway_workspace *workspace = container ? container->pending.workspace : NULL;
+	if (!workspace || !workspace->output || layout_locked(workspace)) {
+		return;
+	}
+	if (layout_overview_mode(workspace) != OVERVIEW_DISABLED) {
+		// The overview decides what it shows
+		return;
+	}
+	if (workspace->pan.edge_panning > 0) {
+		// The pointer is moving the viewport
+		return;
+	}
+	if (!container_is_floating_or_child(container)) {
+		// Tiled containers are arranged with no pan, the active one in the
+		// viewport: that is the pan that shows it, and the rest of the
+		// tiling, the way they were arranged
+		layout_pan(workspace, -workspace->pan.x, -workspace->pan.y);
+		return;
+	}
+	if (!layout_container_pans(container) ||
+			container_toplevel_ancestor(container)->dragging) {
+		// Panning does not move it (full screen, sticky, scratchpad), or it
+		// follows the pointer
+		return;
+	}
+	// A floating container is in view anywhere in the usable area of the
+	// output: it does not know about gaps, but a bar would be over it in the
+	// area it reserves. Pan the minimum to have it there
+	struct wlr_fbox vp;
+	workspace_view_area(workspace, &vp);
+	struct sway_layout_transform transform;
+	layout_transform_container_get(container, false, &transform);
+	layout_transform_box_inv(&transform, &vp);
+	layout_pan(workspace,
+		show_axis(vp.x, vp.width, container->pending.x, container->pending.width),
+		show_axis(vp.y, vp.height, container->pending.y, container->pending.height));
+}
+
+void layout_show_focus(struct sway_workspace *workspace) {
+	if (!workspace) {
+		return;
+	}
+	struct sway_seat *seat = input_manager_current_seat();
+	struct sway_node *focus = seat_get_focus_inactive(seat, &workspace->node);
+	if (focus && focus->type == N_CONTAINER) {
+		layout_show_container(focus->sway_container);
+	}
+}
+
+// Dragging
+
+static void drag_ended_iterator(struct sway_workspace *workspace, void *data) {
+	if (workspace->node.destroying || !workspace->output) {
+		return;
+	}
+	// The overview did not follow the content while dragging
+	workspace->layout.overview.content = (struct wlr_fbox){0};
+	// The viewport of the workspaces that are locked again goes back home
+	locked_apply(workspace);
+}
+
+void layout_drag_set(struct sway_seat *seat, bool *flag, bool dragging) {
+	if (*flag == dragging) {
+		return;
+	}
+	*flag = dragging;
+	if (!layout_dragging()) {
+		// Every workspace was unlocked while dragging
+		root_for_each_workspace(drag_ended_iterator, NULL);
+		transaction_schedule_commit();
+	}
+	// The pointer may be in the outer gaps of a workspace that was locked
+	layout_edge_pan_update(seat);
+}
+
+// Edge panning
+//
+// While the pointer is in the outer gaps of a workspace that is not locked,
+// the viewport of that workspace pans toward the pointer. The pan advances
+// when its output is about to render a frame, so it moves the same distance
+// every frame it shows.
+//
+// The band where the pointer pans is what is left between the usable area of
+// the (virtual) output and the workspace box. It is at least one pixel wide,
+// so a workspace with no outer gaps pans with the pointer at its edge. Areas
+// reserved by layer shell surfaces are outside of the usable area.
+
+// Speed with the pointer at the outer edge of the band, in screen pixels per
+// second. config->infinite_speed_scale multiplies it.
+#define EDGE_PAN_SPEED 1200.0
+// Fraction of that speed at the inner edge of the band
+#define EDGE_PAN_MIN_SPEED 0.25
+// The pointer crosses the band to reach other outputs and layer shell
+// surfaces: wait before panning, and then get up to speed
+#define EDGE_PAN_DELAY_NSEC 150000000LL
+#define EDGE_PAN_RAMP_NSEC 250000000LL
+// Longest step: frames may stop for a while
+#define EDGE_PAN_MAX_STEP_NSEC 100000000LL
+
+// Speed and direction for a pointer at `p` along one axis, in [-1, 1].
+// Positive pans the content toward the end: the pointer is at the beginning.
+// `min_band` is the width of the band when there are no gaps.
+static double edge_pan_axis(double p, double usable, double usable_size,
+		double box, double box_size, double min_band) {
+	const double usable_end = usable + usable_size;
+	const double beg = fmax(box, usable + min_band);
+	const double end = fmin(box + box_size, usable_end - min_band);
+	double depth;
+	if (p < beg) {
+		depth = (beg - p + min_band) / (beg - usable);
+	} else if (p >= end) {
+		depth = (p - end + min_band) / (usable_end - end);
+	} else {
+		return 0.0;
+	}
+	const double speed = EDGE_PAN_MIN_SPEED +
+		(1.0 - EDGE_PAN_MIN_SPEED) * fmin(fmax(depth, 0.0), 1.0);
+	return p < beg ? speed : -speed;
+}
+
+// The workspace the pointer of the seat pans, NULL if none. (vx, vy) is the
+// speed of the pan in layout units of the workspace, for EDGE_PAN_SPEED 1.
+static struct sway_workspace *edge_pan_target(struct sway_seat *seat,
+		double *vx, double *vy) {
+	*vx = *vy = 0.0;
+	if (!seat->cursor || !seat->seatop_impl || !seat->seatop_impl->allow_edge_pan) {
+		return NULL;
+	}
+	if (config->infinite_speed_scale <= 0.0 || root->fullscreen_global ||
+			root->jumping) {
+		return NULL;
+	}
+	double x = seat->cursor->cursor->x, y = seat->cursor->cursor->y;
+	struct sway_workspace *workspace = NULL;
+	// Size of a pixel of the screen in global coordinates
+	double pixel = 1.0;
+	if (layout_overview_workspaces_enabled()) {
+		// The pointer is over the miniature of a workspace: get the point of
+		// the workspace that is there
+		if (!layout_overview_workspaces_map_coordinates(&workspace, &x, &y) ||
+				!workspace || workspace->jump.scale <= 0.0) {
+			return NULL;
+		}
+		pixel = 1.0 / workspace->jump.scale;
+	} else {
+		struct sway_output *output = output_for_coords(x, y);
+		if (!output || !output->enabled) {
+			return NULL;
+		}
+		struct sway_virtual_output *vo = output_virtual_output_at_coords(output, x, y);
+		if (vo && !wlr_box_contains_point(&vo->output_area, x, y)) {
+			// Between virtual outputs
+			return NULL;
+		}
+		workspace = vo ? virtual_output_get_active_workspace(vo) :
+			output_get_active_workspace(output);
+	}
+	if (!workspace || !workspace->output || workspace->node.destroying ||
+			workspace->fullscreen || layout_locked(workspace)) {
+		return NULL;
+	}
+	if (seat->scroll_workspace == workspace) {
+		// A gesture is panning it
+		return NULL;
+	}
+	struct wlr_fbox usable;
+	workspace_view_area(workspace, &usable);
+	if (x < usable.x || x >= usable.x + usable.width ||
+			y < usable.y || y >= usable.y + usable.height) {
+		// Reserved for layer shell surfaces
+		return NULL;
+	}
+	const double dx = edge_pan_axis(x, usable.x, usable.width,
+		workspace->x, workspace->width, pixel);
+	const double dy = edge_pan_axis(y, usable.y, usable.height,
+		workspace->y, workspace->height, pixel);
+	if (dx == 0.0 && dy == 0.0) {
+		return NULL;
+	}
+	// The speed is in pixels of the screen: the same for any scale
+	const double units = pixel / layout_transform_workspace_scale(workspace, false);
+	*vx = dx * units;
+	*vy = dy * units;
+	return workspace;
+}
+
+static void edge_pan_request_frame(struct sway_workspace *workspace) {
+	if (workspace->output) {
+		animation_manager_damage(server.animation_manager,
+			output_animation_clock(workspace->output));
+	}
+}
+
+void layout_edge_pan_cancel(struct sway_seat *seat) {
+	struct sway_workspace *workspace = seat->edge_pan.workspace;
+	if (!workspace) {
+		return;
+	}
+	seat->edge_pan.workspace = NULL;
+	if (--workspace->pan.edge_panning > 0) {
+		// Another seat is still panning it
+		return;
+	}
+	// The viewport rests where it is
+	animation_manager_untrack(server.animation_manager, &workspace->pan);
+	// Show its final state: views that need their position get it now
+	edge_pan_request_frame(workspace);
+}
+
+bool layout_edge_pan_active(struct sway_seat *seat) {
+	return seat->edge_pan.workspace != NULL;
+}
+
+void layout_edge_pan_update(struct sway_seat *seat) {
+	if (seat->edge_pan.stepping) {
+		// The pointer did not move, the viewport did
+		return;
+	}
+	double vx, vy;
+	struct sway_workspace *workspace = edge_pan_target(seat, &vx, &vy);
+	if (workspace == seat->edge_pan.workspace) {
+		if (workspace) {
+			// Make sure frames keep coming
+			edge_pan_request_frame(workspace);
+		}
+		return;
+	}
+	layout_edge_pan_cancel(seat);
+	if (!workspace) {
+		return;
+	}
+	seat->edge_pan.workspace = workspace;
+	seat->edge_pan.moving = false;
+	++workspace->pan.edge_panning;
+	seat->edge_pan.entered = animation_manager_now(server.animation_manager);
+	seat->edge_pan.last = seat->edge_pan.entered;
+	// The pan advances with the frames of the output
+	edge_pan_request_frame(workspace);
+}
+
+static void edge_pan_step(struct sway_seat *seat, struct sway_output *output) {
+	struct sway_workspace *workspace = seat->edge_pan.workspace;
+	double vx, vy;
+	if (edge_pan_target(seat, &vx, &vy) != workspace) {
+		// The workspace locked, a seat operation began...
+		layout_edge_pan_update(seat);
+		return;
+	}
+	struct sway_animation_clock *clock = output_animation_clock(output);
+	// Advance to the time this frame is presented, so every frame shows the
+	// same step
+	const int64_t now = clock ? animation_clock_next_frame(clock) :
+		animation_manager_now(server.animation_manager);
+	int64_t step = now - seat->edge_pan.last;
+	seat->edge_pan.last = now;
+	if (step > EDGE_PAN_MAX_STEP_NSEC) {
+		step = EDGE_PAN_MAX_STEP_NSEC;
+	}
+	const int64_t elapsed = now - seat->edge_pan.entered - EDGE_PAN_DELAY_NSEC;
+	if (step <= 0 || elapsed <= 0) {
+		// Waiting to start
+		edge_pan_request_frame(workspace);
+		return;
+	}
+	if (!seat->edge_pan.moving) {
+		// An animation may be moving the viewport (it was showing a window
+		// that got focus, for example): continue from what is on screen
+		seat->edge_pan.moving = true;
+		if (workspace->pan.edge_panning == 1) {
+			workspace->pan.x = workspace->animation.pan_x.value;
+			workspace->pan.y = workspace->animation.pan_y.value;
+		}
+	}
+	const double ramp = fmin((double)elapsed / EDGE_PAN_RAMP_NSEC, 1.0);
+	const double distance = config->infinite_speed_scale * EDGE_PAN_SPEED *
+		ramp * (step / 1000000000.0);
+	workspace->pan.x += vx * distance;
+	workspace->pan.y += vy * distance;
+	// The viewport follows with no animation, and asks for the next frame.
+	// The pan has its own owner: the scrolling gesture tracks with the
+	// workspace.
+	animated_variable_track(&workspace->animation.pan_x, workspace->pan.x,
+		clock, &workspace->pan);
+	animated_variable_track(&workspace->animation.pan_y, workspace->pan.y,
+		clock, &workspace->pan);
+
+	// The pointer is now over a different point of the canvas: a dragged
+	// window follows it, and what is under the pointer may have changed
+	seat->edge_pan.stepping = true;
+	cursor_moved(seat->cursor);
+	seat->edge_pan.stepping = false;
+}
+
+void layout_edge_pan_frame(struct sway_output *output) {
+	if (!server.input) {
+		return;
+	}
+	struct sway_seat *seat;
+	wl_list_for_each(seat, &server.input->seats, link) {
+		struct sway_workspace *workspace = seat->edge_pan.workspace;
+		if (workspace && workspace->output == output) {
+			edge_pan_step(seat, output);
+		}
+	}
 }

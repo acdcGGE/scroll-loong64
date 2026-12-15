@@ -20,7 +20,7 @@
 #include <wlr/util/transform.h>
 #include "sway/log.h"
 #include "sway/config.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/desktop/transaction.h"
 #include "sway/input/input-manager.h"
 #include "sway/input/seat.h"
@@ -30,6 +30,7 @@
 #include "sway/scene_descriptor.h"
 #include "sway/server.h"
 #include "sway/tree/arrange.h"
+#include "sway/tree/layout.h"
 #include "sway/tree/container.h"
 #include "sway/tree/root.h"
 #include "sway/tree/view.h"
@@ -291,6 +292,8 @@ static int output_repaint_timer_handler(void *data) {
 		return 0;
 	}
 
+	layout_edge_pan_frame(output);
+
 	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
 
 	struct wlr_scene_output_state_options opts = {
@@ -500,6 +503,9 @@ static void handle_present(struct wl_listener *listener, void *data) {
 
 	output->last_presentation = output_event->when;
 	output->refresh_nsec = output_event->refresh;
+	animation_clock_presented(&output->animation_clock,
+		output_event->when.tv_sec * 1000000000LL + output_event->when.tv_nsec,
+		output_event->refresh);
 }
 
 static void handle_request_state(struct wl_listener *listener, void *data) {

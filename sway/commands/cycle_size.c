@@ -8,7 +8,8 @@
 #include "sway/tree/workspace.h"
 #include "sway/tree/layout.h"
 #include "sway/output.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
+#include "sway/desktop/transaction.h"
 #include "util.h"
 
 static const double EPSILON = 0.001;
@@ -76,7 +77,10 @@ static struct cmd_results *cycle_size_floating(enum sway_layout_axis axis, int i
 		current->pending.x -= 0.5 * grow_width;
 		current->pending.width = width;
 		current->pending.content_x -= 0.5 * grow_width;
-		current->pending.content_width += grow_width;
+		if (current->view) {
+			current->pending.content_width +=
+				view_layout_to_surface(current->view, grow_width);
+		}
 	} else {
 		const double fraction = current->pending.height / workspace->height;
 		const double new_fraction = get_closest_fraction(fraction, layout_get_heights(output), inc);
@@ -86,10 +90,13 @@ static struct cmd_results *cycle_size_floating(enum sway_layout_axis axis, int i
 		current->pending.y -= 0.5 * grow_height;
 		current->pending.height = height;
 		current->pending.content_y -= 0.5 * grow_height;
-		current->pending.content_height += grow_height;
+		if (current->view) {
+			current->pending.content_height +=
+				view_layout_to_surface(current->view, grow_height);
+		}
 	}
 
-	animation_set_type(ANIMATION_WINDOW_SIZE);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
 	arrange_container(current);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
@@ -100,60 +107,24 @@ static struct cmd_results *cycle_size_floating(enum sway_layout_axis axis, int i
  */
 static struct cmd_results *cycle_size_tiled(enum sway_layout_axis axis, int inc) {
 	struct sway_container *current = config->handler_context.container;
-	struct sway_workspace *workspace = config->handler_context.workspace;
-	// Only allow layout->type axis resizing of a parent container, not individual windows
-	enum sway_container_layout layout = layout_get_type(workspace);
 	bool horizontal = axis & AXIS_HORIZONTAL;
-	if ((layout == L_HORIZ && horizontal) || (layout == L_VERT && !horizontal)) {
-		if (current->pending.parent) {
-			// Choose parent if not at workspace level yet
-			current = current->pending.parent;
-		}
-	}
 
 	if (container_is_scratchpad_hidden_or_child(current)) {
 		return cmd_results_new(CMD_FAILURE, "Cannot cycle_size a hidden scratchpad container");
 	}
 
+	// Inside of splits, the fractions are of the parent
 	struct sway_output *output = config->handler_context.workspace->output;
-	if (horizontal) {
-		if (current->width_fraction <= 0.0) {
-			current->width_fraction = output->scroller_options.default_width;
-		}
-		double fraction = current->width_fraction;
-		layout_fit_set_fraction(current, AXIS_HORIZONTAL,
-			get_closest_fraction(fraction, layout_get_widths(output), inc));
-		if (layout == L_HORIZ) {
-			// If it has children, propagate its width_fraction, overwriting whatever they had
-			for (int i = 0; i < current->pending.children->length; ++i) {
-				struct sway_container *con = current->pending.children->items[i];
-				con->width_fraction = current->width_fraction;
-			}
-		}
-	} else {
-		if (current->height_fraction <= 0.0) {
-			current->height_fraction = output->scroller_options.default_height;
-		}
-		double fraction = current->height_fraction;
-		layout_fit_set_fraction(current, AXIS_VERTICAL,
-			get_closest_fraction(fraction, layout_get_heights(output), inc));
-		if (layout == L_VERT) {
-			// If it has children, propagate its width_fraction, overwriting whatever they had
-			for (int i = 0; i < current->pending.children->length; ++i) {
-				struct sway_container *con = current->pending.children->items[i];
-				con->height_fraction = current->height_fraction;
-			}
-		}
+	double total;
+	const double fraction = layout_resize_get_fraction(current, axis, &total);
+	if (fraction < 0.0) {
+		return cmd_results_new(CMD_FAILURE, "Cannot resize the container in that direction");
 	}
+	layout_resize_set_fraction(current, axis, get_closest_fraction(fraction,
+		horizontal ? layout_get_widths(output) : layout_get_heights(output), inc));
 
-	animation_set_type(ANIMATION_WINDOW_SIZE);
-	if (current->pending.parent) {
-		arrange_container(current->pending.parent);
-	} else {
-		arrange_workspace(current->pending.workspace);
-	}
-
-	layout_tiling_resize_callback(current);
+	transaction_set_animation(ANIMATION_WINDOW_SIZE);
+	arrange_workspace(current->pending.workspace);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }

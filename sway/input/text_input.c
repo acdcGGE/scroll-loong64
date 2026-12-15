@@ -142,9 +142,14 @@ static void constrain_popup(struct sway_input_popup *popup) {
 
 	if (popup->desc.view) {
 		struct sway_view *view = popup->desc.view;
+		double content_x = view->container->pending.content_x;
+		double content_y = view->container->pending.content_y;
+		struct sway_layout_transform transform;
+		layout_transform_container_get(view->container, false, &transform);
+		layout_transform_point(&transform, &content_x, &content_y);
 		output = wlr_output_layout_output_at(root->output_layout,
-			view->container->pending.content_x + view->geometry.x,
-			view->container->pending.content_y + view->geometry.y);
+			content_x + view->geometry.x,
+			content_y + view->geometry.y);
 
 		parent.width = view->geometry.width;
 		parent.height = view->geometry.height;
@@ -371,9 +376,9 @@ static void relay_handle_text_input(struct wl_listener *listener,
 static void input_popup_set_focus(struct sway_input_popup *popup,
 		struct wlr_surface *surface) {
 	wl_list_remove(&popup->focused_surface_unmap.link);
+	wl_list_init(&popup->focused_surface_unmap.link);
 
 	if (!popup->scene_tree) {
-		wl_list_init(&popup->focused_surface_unmap.link);
 		return;
 	}
 
@@ -384,7 +389,6 @@ static void input_popup_set_focus(struct sway_input_popup *popup,
 	}
 
 	if (surface == NULL) {
-		wl_list_init(&popup->focused_surface_unmap.link);
 		wlr_scene_node_set_enabled(&popup->scene_tree->node, false);
 		return;
 	}

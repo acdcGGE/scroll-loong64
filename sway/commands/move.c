@@ -14,6 +14,7 @@
 #include "sway/server.h"
 #include "sway/tree/arrange.h"
 #include "sway/tree/container.h"
+#include "sway/tree/layout.h"
 #include "sway/tree/root.h"
 #include "sway/tree/workspace.h"
 #include "sway/tree/virtual_output.h"
@@ -21,7 +22,8 @@
 #include "list.h"
 #include "sway/log.h"
 #include "util.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
+#include "sway/desktop/transaction.h"
 
 static const char expected_syntax[] =
 	"Expected 'move <left|right|up|down> <[px] px>' or "
@@ -123,25 +125,31 @@ static void container_move_to_workspace(struct sway_container *container,
 		root_scratchpad_remove_container(container);
 	}
 	if (container->pending.workspace == workspace) {
+		layout_locked_refresh(container);
 		return;
 	}
 	struct sway_workspace *old_workspace = container->pending.workspace;
 	if (container_is_floating(container)) {
 		struct sway_output *old_output = container->pending.workspace->output;
+		struct wlr_fbox vp, old_vp;
+		layout_viewport_box(container, &old_vp);
+		double old_pan_x, old_pan_y;
+		layout_container_pan_get(container, old_workspace, &old_pan_x, &old_pan_y);
 		container_detach(container);
 		workspace_add_floating(workspace, container);
 		container_handle_fullscreen_reparent(container);
-		// If changing output, adjust the coordinates of the window.
-		if (old_output != workspace->output && !container->pending.fullscreen_mode) {
-			struct wlr_box workspace_box, old_workspace_box;
-			workspace_get_box(workspace, &workspace_box);
-			workspace_get_box(old_workspace, &old_workspace_box);
-			floating_fix_coordinates(container, &old_workspace_box, &workspace_box);
+		layout_viewport_box(container, &vp);
+		if (container->pending.fullscreen_mode) {
+		} else if (old_output != workspace->output) {
+			// If changing output, adjust the coordinates of the window.
+			floating_fix_coordinates(container, &old_vp, &vp);
 			if (container->scratchpad && workspace->output) {
-				struct wlr_box output_box;
-				output_get_box(workspace->output, &output_box);
+				struct wlr_box workspace_box;
+				workspace_get_box(workspace, &workspace_box);
 				container->transform = workspace_box;
 			}
+		} else {
+			container_floating_keep_place(container, old_pan_x, old_pan_y);
 		}
 	} else {
 		layout_move_container_to_workspace(container, workspace);
@@ -224,6 +232,13 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 					"Need a container to move");
 		}
 	}
+	if (!container->view && !container_is_floating_or_child(container)) {
+		container = container_get_active_container(container);
+		if (!container) {
+			return cmd_results_new(CMD_INVALID,
+					"Need a container to move");
+		}
+	}
 
 	if (container->pending.fullscreen_mode == FULLSCREEN_GLOBAL) {
 		return cmd_results_new(CMD_FAILURE,
@@ -279,9 +294,8 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 			if (!no_auto_back_and_forth && config->auto_back_and_forth &&
 					seat->prev_workspace_name) {
 				// auto back and forth move
-				if (old_ws && old_ws->name &&
-						strcmp(old_ws->name, ws_name) == 0) {
-					// if target workspace is the current one
+				if (ws && ws == seat_get_focused_workspace(seat)) {
+					// if target workspace is the focused one
 					free(ws_name);
 					ws_name = strdup(seat->prev_workspace_name);
 					ws = workspace_by_name(ws_name);
@@ -318,13 +332,18 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 			}
 		}
 		if (!destination) {
+			// The reference is where the container is in global coordinates
+			struct wlr_fbox box;
+			layout_container_global_box(container, false, &box);
 			struct sway_output *new_output = output_in_direction(argv[1],
-					old_output, container->pending.x, container->pending.y);
-			if (!new_output || !new_output->current.active_workspace) {
+					old_output, box.x, box.y);
+			struct sway_workspace *new_ws = new_output ?
+				output_get_active_workspace(new_output) : NULL;
+			if (!new_ws) {
 				return cmd_results_new(CMD_FAILURE,
 					"Can't find output with name/direction '%s'", argv[1]);
 			}
-			destination = &new_output->current.active_workspace->node;
+			destination = &new_ws->node;
 		}
 	} else if (strcasecmp(argv[0], "mark") == 0) {
 		struct sway_container *dest_con = container_find_mark(argv[1]);
@@ -332,14 +351,12 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 			return cmd_results_new(CMD_FAILURE,
 					"Mark '%s' not found", argv[1]);
 		}
+		if (container_is_scratchpad_hidden_or_child(dest_con)) {
+			return cmd_move_to_scratchpad();
+		}
 		destination = &dest_con->pending.workspace->node;
 	} else {
 		return cmd_results_new(CMD_INVALID, "%s", expected_syntax);
-	}
-
-	if (destination->type == N_CONTAINER &&
-			container_is_scratchpad_hidden(destination->sway_container)) {
-		return cmd_move_to_scratchpad();
 	}
 
 	if (container_is_sticky_or_child(container) && old_output &&
@@ -401,7 +418,7 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 	}
 
 	// restore focus
-	if (focus == &container->node) {
+	if (focus == &container->node || (old_parent && focus == &old_parent->node)) {
 		focus = NULL;
 		if (old_parent != container->pending.parent) {
 			focus = seat_get_focus_inactive(seat, &old_parent->node);
@@ -428,7 +445,7 @@ static struct cmd_results *cmd_move_container(bool no_auto_back_and_forth,
 		}
 		arrange_node(node_get_parent(destination));
 	}
-	animation_set_type(ANIMATION_WINDOW_MOVE);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }
@@ -461,9 +478,8 @@ static struct cmd_results *cmd_move_workspace(int argc, char **argv) {
 		return cmd_results_new(CMD_SUCCESS, NULL);
 	}
 	if (target_vo) {
-		// Moving a workspace to a virtual output of the same physical output
+		// The virtual output may be in another physical output
 		workspace_move_to_virtual_output(workspace, target_vo);
-		arrange_output(old_output);
 	} else {
 		int center_x = workspace->width / 2 + workspace->x,
 			center_y = workspace->height / 2 + workspace->y;
@@ -474,9 +490,10 @@ static struct cmd_results *cmd_move_workspace(int argc, char **argv) {
 				"Can't find output with name/direction '%s'", argv[0]);
 		}
 		workspace_move_to_output(workspace, new_output);
-
-		arrange_output(old_output);
-		arrange_output(new_output);
+	}
+	arrange_output(old_output);
+	if (workspace->output != old_output) {
+		arrange_output(workspace->output);
 	}
 
 	struct sway_seat *seat = config->handler_context.seat;
@@ -484,7 +501,7 @@ static struct cmd_results *cmd_move_workspace(int argc, char **argv) {
 	seat_set_focus(seat, focus);
 	seat_consider_warp_to_focus(seat);
 
-	animation_set_type(ANIMATION_WINDOW_MOVE);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }
@@ -512,7 +529,11 @@ static struct cmd_results *cmd_move_in_direction(
 	}
 
 	if (nomode) {
-		container = container_get_active_view(container)->container;
+		container = container_get_active_container(container);
+		if (!container) {
+			return cmd_results_new(CMD_FAILURE,
+					"Cannot find a container to move");
+		}
 	}
 
 	if (container_is_floating(container)) {
@@ -539,7 +560,7 @@ static struct cmd_results *cmd_move_in_direction(
 			return cmd_results_new(CMD_FAILURE, "Invalid direction for floating container");
 		}
 		container_floating_move_to(container, lx, ly, false);
-		animation_set_type(ANIMATION_WINDOW_MOVE_FLOAT);
+		transaction_set_animation(ANIMATION_WINDOW_MOVE_FLOAT);
 		return cmd_results_new(CMD_SUCCESS, NULL);
 	}
 	struct sway_workspace *old_ws = container->pending.workspace;
@@ -577,9 +598,20 @@ static struct cmd_results *cmd_move_in_direction(
 	struct sway_seat *seat = config->handler_context.seat;
 	seat_consider_warp_to_focus(seat);
 
-	animation_set_type(ANIMATION_WINDOW_MOVE);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE);
 
 	return cmd_results_new(CMD_SUCCESS, NULL);
+}
+
+// Move the floating container to a position in global coordinates. It
+// changes workspace if its center ends up over a different one.
+static void floating_move_to_global(struct sway_container *container,
+		double x, double y) {
+	struct sway_layout_transform transform;
+	layout_transform_container_get(container, false, &transform);
+	layout_transform_point_inv(&transform, &x, &y);
+	container_floating_move_to(container, x, y, false);
+	container_floating_update_workspace(container);
 }
 
 static struct cmd_results *cmd_move_to_position_pointer(
@@ -589,9 +621,13 @@ static struct cmd_results *cmd_move_to_position_pointer(
 		return cmd_results_new(CMD_FAILURE, "No cursor device");
 	}
 	struct wlr_cursor *cursor = seat->cursor->cursor;
-	/* Determine where to put the window. */
-	double lx = cursor->x - container->pending.width / 2;
-	double ly = cursor->y - container->pending.height / 2;
+	/* Determine where to put the window: its size on screen. */
+	const double scale = layout_transform_container_scale(container, false) *
+		layout_overview_workspaces_scale(container->pending.workspace);
+	const double width = scale * container->pending.width;
+	const double height = scale * container->pending.height;
+	double lx = cursor->x - width / 2;
+	double ly = cursor->y - height / 2;
 
 	/* Correct target coordinates to be in bounds (on screen). */
 	struct wlr_output *output = wlr_output_layout_output_at(
@@ -601,18 +637,35 @@ static struct cmd_results *cmd_move_to_position_pointer(
 		wlr_output_layout_get_box(root->output_layout, output, &box);
 		lx = fmax(lx, box.x);
 		ly = fmax(ly, box.y);
-		if (lx + container->pending.width > box.x + box.width) {
-			lx = box.x + box.width - container->pending.width;
+		if (lx + width > box.x + box.width) {
+			lx = box.x + box.width - width;
 		}
-		if (ly + container->pending.height > box.y + box.height) {
-			ly = box.y + box.height - container->pending.height;
+		if (ly + height > box.y + box.height) {
+			ly = box.y + box.height - height;
 		}
 	}
 
-	/* Actually move the container. */
-	container_floating_move_to(container, lx, ly, false);
-	animation_set_type(ANIMATION_WINDOW_MOVE_FLOAT);
+	/* Actually move the container. The cursor is a point of the screen. */
+	layout_overview_workspaces_screen_to_global(container->pending.workspace, &lx, &ly);
+	floating_move_to_global(container, lx, ly);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE_FLOAT);
 	return cmd_results_new(CMD_SUCCESS, NULL);
+}
+
+// The floating container's viewport's box. Used for non-absolute positions
+static void floating_position_vp(struct sway_container *container,
+		struct wlr_fbox *vp) {
+	struct sway_workspace *ws = container->pending.workspace;
+	if (!ws) {
+		struct sway_seat *seat = config->handler_context.seat;
+		ws = seat_get_focused_workspace(seat);
+	}
+	if (!ws) {
+		*vp = (struct wlr_fbox){0};
+		return;
+	}
+	*vp = (struct wlr_fbox){ ws->x, ws->y, ws->width, ws->height };
+	layout_floating_box_from_global(container, vp);
 }
 
 static const char expected_position_syntax[] =
@@ -658,21 +711,21 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
 		}
 		return cmd_move_to_position_pointer(container);
 	} else if (strcmp(argv[0], "center") == 0) {
-		double lx, ly;
 		if (absolute) {
-			lx = root->x + (root->width - container->pending.width) / 2;
-			ly = root->y + (root->height - container->pending.height) / 2;
+			// Center of the output layout, in global coordinates
+			const double scale = layout_transform_container_scale(container, false);
+			floating_move_to_global(container,
+				root->x + (root->width - scale * container->pending.width) / 2,
+				root->y + (root->height - scale * container->pending.height) / 2);
 		} else {
-			struct sway_workspace *ws = container->pending.workspace;
-			if (!ws) {
-				struct sway_seat *seat = config->handler_context.seat;
-				ws = seat_get_focused_workspace(seat);
-			}
-			lx = ws->x + (ws->width - container->pending.width) / 2;
-			ly = ws->y + (ws->height - container->pending.height) / 2;
+			// Center of the workspace's viewport
+			struct wlr_fbox vp;
+			floating_position_vp(container, &vp);
+			container_floating_move_to(container,
+				vp.x + (vp.width - container->pending.width) / 2,
+				vp.y + (vp.height - container->pending.height) / 2, false);
 		}
-		container_floating_move_to(container, lx, ly, false);
-		animation_set_type(ANIMATION_WINDOW_MOVE_FLOAT);
+		transaction_set_animation(ANIMATION_WINDOW_MOVE_FLOAT);
 		return cmd_results_new(CMD_SUCCESS, NULL);
 	}
 
@@ -705,11 +758,9 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
 		return cmd_results_new(CMD_INVALID, "Invalid y position specified");
 	}
 
-	struct sway_workspace *ws = container->pending.workspace;
-	if (!ws) {
-		struct sway_seat *seat = config->handler_context.seat;
-		ws = seat_get_focused_workspace(seat);
-	}
+	// Positions are relative to the current viewport
+	struct wlr_fbox vp;
+	floating_position_vp(container, &vp);
 
 	switch (lx.unit) {
 	case MOVEMENT_UNIT_PPT:
@@ -722,7 +773,7 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
 					"Cannot move to absolute positions by ppt");
 		}
 		// Convert to px
-		lx.amount = ws->width * lx.amount / 100;
+		lx.amount = vp.width * lx.amount / 100;
 		lx.unit = MOVEMENT_UNIT_PX;
 		// Falls through
 	case MOVEMENT_UNIT_PX:
@@ -744,7 +795,7 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
 					"Cannot move to absolute positions by ppt");
 		}
 		// Convert to px
-		ly.amount = ws->height * ly.amount / 100;
+		ly.amount = vp.height * ly.amount / 100;
 		ly.unit = MOVEMENT_UNIT_PX;
 		// Falls through
 	case MOVEMENT_UNIT_PX:
@@ -754,12 +805,14 @@ static struct cmd_results *cmd_move_to_position(int argc, char **argv) {
 		sway_assert(false, "invalid y unit");
 		break;
 	}
-	if (!absolute) {
-		lx.amount += ws->x;
-		ly.amount += ws->y;
+	if (absolute) {
+		// A position in global coordinates
+		floating_move_to_global(container, lx.amount, ly.amount);
+	} else {
+		container_floating_move_to(container, vp.x + lx.amount,
+			vp.y + ly.amount, false);
 	}
-	container_floating_move_to(container, lx.amount, ly.amount, false);
-	animation_set_type(ANIMATION_WINDOW_MOVE_FLOAT);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE_FLOAT);
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }
 
@@ -773,6 +826,13 @@ static struct cmd_results *cmd_move_to_scratchpad(void) {
 	}
 	if (node->type == N_WORKSPACE) {
 		con = seat_get_focus_inactive_tiling(config->handler_context.seat, ws);
+	}
+	if (con) {
+		con = container_get_active_container(con);
+	}
+	if (!con) {
+		return cmd_results_new(CMD_INVALID,
+				"Can't find a container to move to the scratchpad");
 	}
 
 	// If the container is in a floating split container,
@@ -791,7 +851,7 @@ static struct cmd_results *cmd_move_to_scratchpad(void) {
 	} else if (con->pending.workspace) {
 		root_scratchpad_hide(con);
 	}
-	animation_set_type(ANIMATION_WINDOW_MOVE);
+	transaction_set_animation(ANIMATION_WINDOW_MOVE);
 	return cmd_results_new(CMD_SUCCESS, NULL);
 }
 

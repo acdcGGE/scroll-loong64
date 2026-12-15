@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 #include <wlr/types/wlr_ext_workspace_v1.h>
+#include "sway/config.h"
 #include "sway/input/input-manager.h"
 #include "sway/input/seat.h"
 #include "sway/ipc-server.h"
@@ -17,9 +18,9 @@
 #include "sway/tree/root.h"
 #include "sway/tree/virtual_output.h"
 #include "sway/tree/workspace.h"
+#include "sway/tree/layout.h"
 #include "list.h"
-
-static int virtual_output_next_id = 0;
+#include "stringop.h"
 
 static struct sway_virtual_output *virtual_output_create(
 		struct sway_output *output) {
@@ -33,11 +34,6 @@ static struct sway_virtual_output *virtual_output_create(
 		free(vo);
 		return NULL;
 	}
-	char name[256];
-	snprintf(name, sizeof(name), "%s-VO%d",
-		output->wlr_output ? output->wlr_output->name : "OUTPUT",
-		++virtual_output_next_id);
-	vo->name = strdup(name);
 	list_add(output->virtual_outputs, vo);
 	return vo;
 }
@@ -64,24 +60,25 @@ void output_virtual_outputs_create(struct sway_output *output) {
 	if (!output->virtual_outputs) {
 		return;
 	}
-	output->root_virtual_output = virtual_output_create(output);
+	struct sway_virtual_output *vo = virtual_output_create(output);
+	if (vo) {
+		vo->name = strdup(output->wlr_output->name);
+	}
+	output->root_virtual_output = vo;
 }
 
 void output_virtual_outputs_destroy(struct sway_output *output) {
 	if (!output->virtual_outputs) {
 		return;
 	}
-	// Workspaces should have been detached already, but make sure no scene
-	// node keeps a pointer to any of the virtual outputs we are freeing
+	// Workspaces should have been detached already, but make sure none keeps
+	// a pointer to any of the virtual outputs we are freeing
 	for (int i = 0; i < output->virtual_outputs->length; ++i) {
 		struct sway_virtual_output *vo = output->virtual_outputs->items[i];
 		for (int j = 0; j < vo->workspaces->length; ++j) {
 			struct sway_workspace *ws = vo->workspaces->items[j];
 			if (ws->virtual_output == vo) {
 				ws->virtual_output = NULL;
-				if (ws->layers.tiling) {
-					ws->layers.tiling->node.info.output_box = NULL;
-				}
 			}
 		}
 		virtual_output_free(vo);
@@ -91,7 +88,7 @@ void output_virtual_outputs_destroy(struct sway_output *output) {
 	output->root_virtual_output = NULL;
 }
 
-struct sway_virtual_output *output_virtual_outputs_get_default(
+static struct sway_virtual_output *output_virtual_outputs_get_default(
 		struct sway_output *output) {
 	if (!output || !output->root_virtual_output) {
 		return NULL;
@@ -330,12 +327,6 @@ void virtual_output_attach_workspace(struct sway_virtual_output *vo,
 		vo->active_workspace = ws;
 	}
 	virtual_output_sort_workspaces(vo);
-	if (ws->layers.tiling) {
-		// Cover for the fallback output, which doesn't have geometry
-		ws->layers.tiling->node.info.output_box =
-			(vo->output_area.width > 0 && vo->output_area.height > 0) ?
-			&vo->output_area : NULL;
-	}
 }
 
 void virtual_output_detach_workspace(struct sway_workspace *ws) {
@@ -350,9 +341,6 @@ void virtual_output_detach_workspace(struct sway_workspace *ws) {
 	ws->virtual_output = NULL;
 	if (vo->active_workspace == ws) {
 		vo->active_workspace = vo->workspaces->length ? vo->workspaces->items[0] : NULL;
-	}
-	if (ws->layers.tiling) {
-		ws->layers.tiling->node.info.output_box = NULL;
 	}
 }
 
@@ -370,6 +358,7 @@ void virtual_output_set_workspace(struct sway_workspace *ws,
 	arrange_workspace(ws);
 	node_set_dirty(&ws->node);
 	node_set_dirty(&vo->output->node);
+	layout_overview_workspaces_recompute_scale();
 }
 
 struct sway_workspace *virtual_output_create_workspace(
@@ -377,15 +366,12 @@ struct sway_workspace *virtual_output_create_workspace(
 	if (!vo || !vo->output) {
 		return NULL;
 	}
-	char *name = workspace_next_name(vo->output->wlr_output->name);
+	char *name = workspace_next_name_in_virtual_output(vo);
 	if (!name) {
 		return NULL;
 	}
-	struct sway_workspace *ws = workspace_create(vo->output, name);
+	struct sway_workspace *ws = workspace_create_in_virtual_output(vo, name);
 	free(name);
-	if (ws) {
-		virtual_output_set_workspace(ws, vo);
-	}
 	return ws;
 }
 
@@ -395,26 +381,47 @@ void output_virtual_outputs_arrange(struct sway_output *output) {
 	}
 	output_virtual_outputs_update_geometry(output);
 	for (int i = 0; i < output->workspaces->length; ++i) {
-		struct sway_workspace *ws = output->workspaces->items[i];
-		if (ws->virtual_output && ws->layers.tiling) {
-			struct wlr_box *area = &ws->virtual_output->output_area;
-			ws->layers.tiling->node.info.output_box =
-				(area->width > 0 && area->height > 0) ? area : NULL;
-		}
-		arrange_workspace(ws);
+		arrange_workspace(output->workspaces->items[i]);
 	}
 	node_set_dirty(&output->node);
+	layout_overview_workspaces_recompute_scale();
 	if (output->enabled && output->scene_output) {
 		output_damage_whole(output);
 	}
 }
 
-void virtual_output_split(struct sway_virtual_output *vo,
-		enum sway_virtual_output_split direction, double fraction, int gap) {
-	if (!vo || !vo->output || vo->children[0] ||
-			(direction != VIRTUAL_OUTPUT_SPLIT_HORIZONTAL &&
-			 direction != VIRTUAL_OUTPUT_SPLIT_VERTICAL)) {
-		return;
+// Called when vo gets a new name. It brings the workspaces assigned to its
+// name by the config
+static void virtual_output_restore_workspaces(struct sway_virtual_output *vo) {
+	struct sway_output *output = vo->output;
+	list_t *assigned = create_list();
+	for (int i = 0; i < output->workspaces->length; ++i) {
+		struct sway_workspace *ws = output->workspaces->items[i];
+		struct sway_virtual_output *ws_vo;
+		workspace_get_assigned_output(ws->name, &ws_vo);
+		if (ws_vo == vo) {
+			list_add(assigned, ws);
+		}
+	}
+	for (int i = 0; i < assigned->length; ++i) {
+		workspace_move_to_virtual_output(assigned->items[i], vo);
+	}
+	list_free(assigned);
+}
+
+void output_virtual_outputs_populate(struct sway_output *output) {
+	for (int i = 0; i < output->virtual_outputs->length; ++i) {
+		struct sway_virtual_output *vo = output->virtual_outputs->items[i];
+		if (!vo->children[0] && vo->workspaces->length == 0) {
+			virtual_output_create_workspace(vo);
+		}
+	}
+}
+
+bool virtual_output_split(struct sway_virtual_output *vo,
+		enum wlr_direction direction, double fraction, int gap) {
+	if (!vo || !vo->output || vo->children[0]) {
+		return false;
 	}
 	struct sway_output *output = vo->output;
 	struct sway_virtual_output *node = virtual_output_create(output);
@@ -426,11 +433,14 @@ void virtual_output_split(struct sway_virtual_output *vo,
 		if (child) {
 			virtual_output_remove(child);
 		}
-		return;
+		return false;
 	}
 
-	// The leaf becomes the first child of a new split node, which takes its
-	// place in the tree. The new virtual output becomes the second child
+	// The leaf becomes a child of a new split node, which takes its place in
+	// the tree. The new virtual output becomes the other child, the first one
+	// (left/top) or the second one (right/bottom) depending on the direction
+	const int vo_index =
+		direction == WLR_DIRECTION_LEFT || direction == WLR_DIRECTION_UP;
 	node->parent = vo->parent;
 	if (vo->parent) {
 		if (vo->parent->children[0] == vo) {
@@ -441,17 +451,61 @@ void virtual_output_split(struct sway_virtual_output *vo,
 	} else {
 		output->root_virtual_output = node;
 	}
-	node->children[0] = vo;
-	node->children[1] = child;
-	node->split = direction;
-	node->fraction = fraction;
+	node->children[vo_index] = vo;
+	node->children[1 - vo_index] = child;
+	node->split =
+		direction == WLR_DIRECTION_LEFT || direction == WLR_DIRECTION_RIGHT ?
+		VIRTUAL_OUTPUT_SPLIT_VERTICAL : VIRTUAL_OUTPUT_SPLIT_HORIZONTAL;
+	// fraction is the size of vo, and the split node stores its first child's
+	node->fraction = vo_index ? 1.0 - fraction : fraction;
 	node->gap = gap;
 	vo->parent = node;
 	child->parent = node;
 
-	// A virtual output needs to have at least one workspace
-	virtual_output_create_workspace(child);
+	// The split node takes the name of the leaf, and its children add their
+	// index to it
+	node->name = vo->name;
+	vo->name = format_str("%s:%d", node->name, vo_index);
+	child->name = format_str("%s:%d", node->name, 1 - vo_index);
+
+	virtual_output_restore_workspaces(vo);
+	virtual_output_restore_workspaces(child);
+	// A virtual output needs to have at least one workspace, unless its output
+	// is being enabled and has none yet
+	if (child->workspaces->length == 0 && output->workspaces->length) {
+		virtual_output_create_workspace(child);
+	}
 	output_virtual_outputs_arrange(output);
+	return true;
+}
+
+struct virtual_output_config *virtual_output_find_config(const char *name) {
+	for (int i = 0; i < config->virtual_output_configs->length; ++i) {
+		struct virtual_output_config *voc =
+			config->virtual_output_configs->items[i];
+		if (strcasecmp(voc->name, name) == 0) {
+			return voc;
+		}
+	}
+	return NULL;
+}
+
+void virtual_outputs_apply_config(void) {
+	// A split creates virtual outputs the config may split too, so repeat
+	// until there is nothing left to split
+	bool split;
+	do {
+		split = false;
+		for (int i = 0; i < config->virtual_output_configs->length; ++i) {
+			struct virtual_output_config *voc =
+				config->virtual_output_configs->items[i];
+			if (voc->direction &&
+					virtual_output_split(virtual_output_by_name(voc->name),
+					voc->direction, voc->fraction, voc->gap)) {
+				split = true;
+			}
+		}
+	} while (split);
 }
 
 static void virtual_output_merge(struct sway_virtual_output *node,
@@ -476,9 +530,6 @@ static void virtual_output_merge(struct sway_virtual_output *node,
 			int index = list_find(node->workspaces, ws);
 			list_del(node->workspaces, index);
 			ws->virtual_output = NULL;
-			if (ws->layers.tiling) {
-				ws->layers.tiling->node.info.output_box = NULL;
-			}
 		}
 	}
 	struct sway_virtual_output *first = node->children[0];
@@ -512,8 +563,13 @@ void virtual_output_split_reset(struct sway_virtual_output *vo) {
 		output->root_virtual_output = vo;
 	}
 	vo->parent = grandparent;
+	// The surviving leaf takes the name of the split node
+	free(vo->name);
+	vo->name = node->name;
+	node->name = NULL;
 
 	virtual_output_merge(node, vo);
+	virtual_output_restore_workspaces(vo);
 	output_virtual_outputs_arrange(output);
 }
 
@@ -527,7 +583,7 @@ void virtual_output_toggle_maximize(struct sway_output *output) {
 		struct sway_workspace *ws = output->workspaces->items[i];
 		if (ws->ext_workspace) {
 			wlr_ext_workspace_handle_v1_set_active(ws->ext_workspace,
-					workspace_is_visible(ws));
+					workspace_is_visible_settled(ws));
 		}
 	}
 }

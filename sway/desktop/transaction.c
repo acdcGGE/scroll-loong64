@@ -10,13 +10,15 @@
 #include "sway/scene_descriptor.h"
 #include "sway/desktop/idle_inhibit_v1.h"
 #include "sway/desktop/transaction.h"
-#include "sway/desktop/animation.h"
+#include "sway/desktop/animate.h"
 #include "sway/input/cursor.h"
 #include "sway/input/input-manager.h"
 #include "sway/output.h"
 #include "sway/server.h"
 #include "sway/layers.h"
+#include "sway/tree/arrange.h"
 #include "sway/tree/container.h"
+#include "sway/tree/filter.h"
 #include "sway/tree/node.h"
 #include "sway/tree/virtual_output.h"
 #include "sway/tree/view.h"
@@ -32,6 +34,7 @@ struct sway_transaction {
 	size_t num_waiting;
 	size_t num_configures;
 	struct timespec commit_time;
+	enum sway_animation_type animation;
 	bool disable_animations;
 };
 
@@ -57,44 +60,24 @@ static struct sway_transaction *transaction_create(void) {
 	}
 	transaction->instructions = create_list();
 	transaction->workspaces = create_list();
+	transaction->animation = ANIMATION_DEFAULT;
 	return transaction;
 }
 
-void transaction_destroy(struct sway_transaction *transaction) {
+static void transaction_destroy(struct sway_transaction *transaction) {
 	// Free instructions
 	for (int i = 0; i < transaction->instructions->length; ++i) {
 		struct sway_transaction_instruction *instruction =
 			transaction->instructions->items[i];
 		struct sway_node *node = instruction->node;
-		node->ntxnrefs--;
 		if (node->instruction == instruction) {
 			node->instruction = NULL;
 		}
 		if (node->type == N_CONTAINER) {
 			free(instruction->container_state.formatted_title);
 		}
-		if (node->destroying && node->ntxnrefs == 0 && !node->dirty) {
-			switch (node->type) {
-			case N_ROOT:
-				sway_assert(false, "Never reached");
-				break;
-			case N_LAYER_SURFACE:
-				layer_surface_destroy(node->sway_layer_surface);
-				break;
-			case N_LAYER_POPUP:
-				layer_popup_destroy(node->sway_layer_popup);
-				break;
-			case N_OUTPUT:
-				output_destroy(node->sway_output);
-				break;
-			case N_WORKSPACE:
-				workspace_destroy(node->sway_workspace);
-				break;
-			case N_CONTAINER:
-				container_destroy(node->sway_container);
-				break;
-			}
-		}
+		// Nodes that are being destroyed are freed when their last reference is gone
+		node_unref(node);
 		free(instruction);
 	}
 	list_free(transaction->instructions);
@@ -117,6 +100,11 @@ static void copy_output_state(struct sway_output *output,
 	list_cat(state->workspaces, output->workspaces);
 
 	state->active_workspace = output_get_active_workspace(output);
+
+	if (output->workspace_switch_animated) {
+		state->workspace_switch_animated = true;
+		output->workspace_switch_animated = false;
+	}
 }
 
 static void copy_workspace_state(struct sway_workspace *ws,
@@ -220,7 +208,7 @@ static void transaction_add_node(struct sway_transaction *transaction,
 
 	// Check if we have an instruction for this node already, in which case we
 	// update that instead of creating a new one.
-	if (node->ntxnrefs > 0) {
+	if (node->refs > 0) {
 		for (int idx = 0; idx < transaction->instructions->length; idx++) {
 			struct sway_transaction_instruction *other =
 				transaction->instructions->items[idx];
@@ -241,7 +229,7 @@ static void transaction_add_node(struct sway_transaction *transaction,
 		instruction->server_request = server_request;
 
 		list_add(transaction->instructions, instruction);
-		node->ntxnrefs++;
+		node_ref(node);
 	} else if (server_request) {
 		instruction->server_request = true;
 	}
@@ -286,8 +274,12 @@ static void apply_workspace_state(struct sway_workspace *ws,
 }
 
 static void apply_container_state(struct sway_container *container,
-		struct sway_container_state *state) {
+		struct sway_container_state *state, struct sway_animation_spec *crossfade) {
 	struct sway_view *view = container->view;
+	// The view has been on screen with content of a different size
+	const bool resized = view && container->current.workspace &&
+		(state->content_width != container->current.content_width ||
+			state->content_height != container->current.content_height);
 	// There are separate children lists for each instruction state, the
 	// container's current state and the container's pending state
 	// (ie. con->children). The list itself needs to be freed here.
@@ -301,8 +293,13 @@ static void apply_container_state(struct sway_container *container,
 	state->formatted_title = NULL;
 
 	if (view) {
-		if (view->saved_surface_tree) {
-			if (!container->node.destroying || container->node.ntxnrefs == 1) {
+		// Keep the last frame of a closing view, so the fade out
+		// animation has something to fade. It is destroyed together
+		// with the container or when the view is mapped again.
+		if (view->saved_surface_tree && !container->node.destroying) {
+			if (crossfade && resized) {
+				view_begin_crossfade(view, crossfade);
+			} else {
 				view_remove_saved_buffer(view);
 			}
 		}
@@ -360,587 +357,37 @@ static void disable_container(struct sway_container *con) {
 	}
 }
 
-static double get_active_position_pin(struct sway_workspace *workspace,
-		enum sway_container_layout layout, list_t *children, int active_idx,
-		int gaps, float scale, struct sway_container *pin) {
-	// We consider all the possible positions where each container is next to
-	// the pin. We choose the one that shows the active container and makes it
-	// move as little as possible.
-	struct sway_container *active = children->items[active_idx];
-	int pin_idx = list_find(children, pin);
-	if (layout == L_HORIZ) {
-		// Add/substract 1 to account for rounding errors due to widths/heights
-		// computed using layout fractions. The extra pixel will be absorbed by
-		// the gaps.
-		const double workspace_beg = workspace->x - 1;
-		const double workspace_end = workspace->x + workspace->width + 1;
-		const double a_x = active->pending.x;
-		if (layout_pin_get_position(workspace) == PIN_BEGINNING) {
-			if (active == pin) {
-				return workspace->x + scale * gaps;
-			}
-			// Set the active to the right of the pin, and test how many before it
-			// fit while keeping the active inside of the viewport. Choose the one
-			// that moves the active column the least.
-			double cx0 = workspace->x + scale * (pin->pending.width + 2.0 * gaps);
-			int c = active_idx;
-			double best_movement = cx0 + scale * gaps - a_x;
-			const double caw = scale * (active->pending.width + 2.0 * gaps);
-			for (int i = active_idx - 1; i >= 0; i--) {
-				struct sway_container *con = children->items[i];
-				if (con != pin) {
-					double cw = scale * (con->current.width +  2.0 * gaps);
-					cx0 += cw;
-					if (cx0 + caw > workspace_end) {
-						break;
-					}
-					const double a_x0 = cx0 + scale * gaps;
-					if (fabs(a_x0 - a_x) < fabs(best_movement)) {
-						best_movement = a_x0 - a_x;
-						c = i;
-					}
-				}
-			}
-			if (pin_idx >= c) {
-				list_move_to(children, c, pin);
-			} else {
-				list_move_to(children, c - 1, pin);
-			}
-			return best_movement + a_x;
-		} else {
-			if (active == pin) {
-				return workspace->x + workspace->width - scale * (pin->pending.width + gaps);
-			}
-			double cx1 = workspace->x + workspace->width - scale * (pin->pending.width + 2.0 * gaps);
-			int c = active_idx;
-			const double caw = scale * (active->pending.width + 2.0 * gaps);
-			double best_movement = cx1 - caw + scale * gaps - a_x;
-			for (int i = active_idx + 1; i < children->length; ++i) {
-				struct sway_container *con = children->items[i];
-				if (con != pin) {
-					double cw = scale * (con->current.width +  2.0 * gaps);
-					cx1 -= cw;
-					if (cx1 - caw < workspace_beg) {
-						break;
-					}
-					const double a_x0 = cx1 - caw + scale * gaps;
-					if (fabs(a_x0 - a_x) < fabs(best_movement)) {
-						best_movement = a_x0 - a_x;
-						c = i;
-					}
-				}
-			}
-			if (pin_idx >= c) {
-				list_move_to(children, c + 1, pin);
-			} else {
-				list_move_to(children, c, pin);
-			}
-			return best_movement + a_x;
-		}
-	} else {
-		const double workspace_beg = workspace->y - 1;
-		const double workspace_end = workspace->y + workspace->height + 1;
-		const double a_y = active->pending.y;
-		if (layout_pin_get_position(workspace) == PIN_BEGINNING) {
-			if (active == pin) {
-				return workspace->y + scale * gaps;
-			}
-			double cy0 = workspace->y + scale * (pin->pending.height + 2.0 * gaps);
-			int c = active_idx;
-			double best_movement = cy0 + scale * gaps - a_y;
-			const double cah = scale * (active->pending.height + 2.0 * gaps);
-			for (int i = active_idx - 1; i >= 0; i--) {
-				struct sway_container *con = children->items[i];
-				if (con != pin) {
-					double ch = scale * (con->current.height +  2.0 * gaps);
-					cy0 += ch;
-					if (cy0 + cah > workspace_end) {
-						break;
-					}
-					const double a_y0 = cy0 + scale * gaps;
-					if (fabs(a_y0 - a_y) < fabs(best_movement)) {
-						best_movement = a_y0 - a_y;
-						c = i;
-					}
-				}
-			}
-			if (pin_idx >= c) {
-				list_move_to(children, c, pin);
-			} else {
-				list_move_to(children, c - 1, pin);
-			}
-			return best_movement + a_y;
-		} else {
-			if (active == pin) {
-				return workspace->y + workspace->height - scale * (pin->pending.height + gaps);
-			}
-			double cy1 = workspace->y + workspace->height - scale * (pin->pending.height + 2.0 * gaps);
-			int c = active_idx;
-			const double cah = scale * (active->pending.height + 2.0 * gaps);
-			double best_movement = cy1 - cah + scale * gaps - a_y;
-			for (int i = active_idx + 1; i < children->length; ++i) {
-				struct sway_container *con = children->items[i];
-				if (con != pin) {
-					double ch = scale * (con->current.height +  2.0 * gaps);
-					cy1 -= ch;
-					if (cy1 - cah < workspace_beg) {
-						break;
-					}
-					const double a_y0 = cy1 - cah + scale * gaps;
-					if (fabs(a_y0 - a_y) < fabs(best_movement)) {
-						best_movement = a_y0 - a_y;
-						c = i;
-					}
-				}
-			}
-			if (pin_idx >= c) {
-				list_move_to(children, c + 1, pin);
-			} else {
-				list_move_to(children, c, pin);
-			}
-			return best_movement + a_y;
-		}
-	}
+static void scene_arrange_container(struct sway_container *con,
+		bool title_bar, struct sway_workspace *workspace);
+
+static void container_clear_clip(struct sway_container *con) {
+	wlr_scene_node_info_set_output(&con->scene_tree->node, NULL);
+	wlr_scene_node_info_set_output_box(&con->scene_tree->node, NULL);
 }
 
-static double get_active_position(struct sway_workspace *workspace,
-		enum sway_container_layout layout, list_t *children, int active_idx,
-		int gaps, float scale) {
-	// We consider all the possible positions where each container is at the
-	// left/top edge and at the right/bottom edge. We choose the one that leaves
-	// the active container inside the viewport, moves the active as little as
-	// possible, and leaves no empty space in the viewport.
-
-	// First, find the range of containers that being on each edge of the viewport,
-	// allow the active one to be seen completely.
-	bool move = false;
-	double best_movement = DBL_MAX;
-	int c_l = 0, c_r = children->length - 1;
-	struct sway_container *active = children->items[active_idx];
-	if (layout == L_HORIZ) {
-		// Add/substract 1 to account for rounding errors due to widths/heights
-		// computed using layout fractions. The extra pixel will be absorbed by
-		// the gaps.
-		const double workspace_beg = workspace->x - 1;
-		const double workspace_end = workspace->x + workspace->width + 1;
-		const double a_x = active->pending.x;
-		// Set the active at the left/top edge and test how many after it
-		// fit within the viewport fully
-		double x1 = workspace->x + scale * gaps;
-		for (int c = active_idx; c < children->length; ++c) {
-			struct sway_container *con = children->items[c];
-			x1 += scale * (con->current.width + gaps);
-			// For those that fit, locate each one at the end of the viewport,
-			// and check the previous ones don't leave any empty space.
-			if (x1 <= workspace_end) {
-				c_r = c;
-				// Test from c_r to the beginning
-				double movement = DBL_MAX;
-				double cx0 = workspace->x + workspace->width;
-				bool space = true;
-				bool fits = false;
-				for (int i = c_r; i >= 0; i--) {
-					struct sway_container *con = children->items[i];
-					cx0 -= scale * (con->current.width + 2.0 * gaps);
-					if (i == active_idx) {
-						movement = (cx0 + scale * gaps) - a_x;
-					}
-					if (cx0 <= workspace_beg) {
-						space = false;
-						if (cx0 < workspace_beg) {
-							break;
-						}
-					}
-					if (c_r == children->length - 1 && i == 0) {
-						fits = true;
-					}
-				}
-				if ((!space || fits) && fabs(movement) < fabs(best_movement)) {
-					move = true;
-					best_movement = movement;
-				}
-			} else {
-				break;
-			}
+static void scene_arrange_children(struct sway_workspace *workspace,
+		list_t *children) {
+	const bool jumping = layout_overview_mode(workspace) == OVERVIEW_JUMP;
+	for (int i = 0; i < children->length; ++i) {
+		struct sway_container *child = children->items[i];
+		container_clear_clip(child);
+		if (jumping && child->current.filtered) {
+			continue;
 		}
-		// Set the active at the right/bottom edge and test how many before it
-		// fit within the viewport fully
-		double x0 = workspace->x + workspace->width - scale * gaps;
-		for (int c = active_idx; c >= 0; --c) {
-			struct sway_container *con = children->items[c];
-			x0 -= scale * (con->current.width + gaps);
-			// For those that fit, locate each one at the beginning of the viewport,
-			// and check the next ones don't leave any empty space.
-			if (x0 >= workspace_beg) {
-				c_l = c;
-				// Test from c_l to the end
-				double movement = DBL_MAX;
-				double cx1 = workspace->x;
-				bool space = true;
-				bool fits = false;
-				for (int i = c_l; i < children->length; ++i) {
-					if (i == active_idx) {
-						movement = (cx1 + scale * gaps) - a_x;
-					}
-					struct sway_container *con = children->items[i];
-					cx1 += scale * (con->current.width + 2.0 * gaps);
-					if (cx1 >= workspace_end) {
-						space = false;
-						if (cx1 > workspace_end) {
-							break;
-						}
-					}
-					if (c_l == 0 && i == children->length - 1) {
-						fits = true;
-					}
-				}
-				if ((!space || fits) && fabs(movement) < fabs(best_movement)) {
-					move = true;
-					best_movement = movement;
-				}
-			} else {
-				break;
-			}
-		}
-		if (!move) {
-			return a_x;
-		}
-		return a_x + best_movement;
-	} else {
-		const double workspace_beg = workspace->y - 1;
-		const double workspace_end = workspace->y + workspace->height + 1;
-		const double a_y = active->pending.y;
-		double y0 = workspace->y + workspace->height - scale * gaps;
-		for (int c = active_idx; c >= 0; --c) {
-			struct sway_container *con = children->items[c];
-			y0 -= scale * (con->current.height + gaps);
-			if (y0 >= workspace_beg) {
-				c_l = c;
-				// Test from c_l to the end
-				double movement = DBL_MAX;
-				double cy1 = workspace->y;
-				bool space = true;
-				bool fits = false;
-				for (int i = c_l; i < children->length; ++i) {
-					if (i == active_idx) {
-						movement = (cy1 + scale * gaps) - a_y;
-					}
-					struct sway_container *con = children->items[i];
-					cy1 += scale * (con->current.height + 2.0 * gaps);
-					if (cy1 >= workspace_end) {
-						space = false;
-						if (cy1 > workspace_end) {
-							break;
-						}
-					}
-					if (c_l == 0 && i == children->length - 1) {
-						fits = true;
-					}
-				}
-				if ((!space || fits) &&	fabs(movement) < fabs(best_movement)) {
-					move = true;
-					best_movement = movement;
-				}
-			} else {
-				break;
-			}
-		}
-		double y1 = workspace->y + scale * gaps;
-		for (int c = active_idx; c < children->length; ++c) {
-			struct sway_container *con = children->items[c];
-			y1 += scale * (con->current.height + gaps);
-			if (y1 <= workspace_end) {
-				c_r = c;
-				// Test from c_r to the beginning
-				double movement = DBL_MAX;
-				double cy0 = workspace->y + workspace->height;
-				bool space = true;
-				bool fits = false;
-				for (int i = c_r; i >= 0; i--) {
-					struct sway_container *con = children->items[i];
-					cy0 -= scale * (con->current.height + 2.0 * gaps);
-					if (i == active_idx) {
-						movement = (cy0 + scale * gaps) - a_y;
-					}
-					if (cy0 <= workspace_beg) {
-						space = false;
-						if (cy0 < workspace_beg) {
-							break;
-						}
-					}
-					if (c_r == children->length - 1 && i == 0) {
-						fits = true;
-					}
-				}
-				if ((!space || fits) &&	fabs(movement) < fabs(best_movement)) {
-					move = true;
-					best_movement = movement;
-				}
-			} else {
-				break;
-			}
-		}
-		if (!move) {
-			return a_y;
-		}
-		return a_y + best_movement;
-	}
-}
-
-// Workspace stores in x, y the logical coordinate that will be applied to a node
-// with x, y = 0, and it includes gaps_out. So if we want to place
-// a container on the leftmost possible position, we should use gaps_in, and it will
-// include both gaps, out and the container's in. Workspace also stores its width
-// and height, and they are the effective, available space: viewport resolution
-// minus 2 * gaps_out.
-static double compute_active_offset(struct sway_workspace *workspace,
-		enum sway_container_layout layout, list_t *children, int active_idx,
-		int width, int height, int gaps, struct sway_container *pin) {
-	struct sway_container *active = children->items[active_idx];
-	// Offsets may be wrong, so consider only the active position and all the
-	// widths and order are valid. Also, when the workspace is scaled, offsets
-	// and sizes are not.
-	double scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0;
-	if (layout == L_HORIZ) {
-		bool center = layout_modifiers_get_center_horizontal(workspace);
-		if (center) {
-			return workspace->x + 0.5 * (width - scale * active->current.width);
-		}
-		// Center row if space available
-        double lwidth = 0, rwidth = 0;
-        for (int i = 0; i < active_idx; ++i) {
-			struct sway_container *con = children->items[i];
-            lwidth += scale * (con->current.width + 2 * gaps);
-        }
-		lwidth = round(lwidth);
-        for (int i = active_idx; i < children->length; ++i) {
-			struct sway_container *con = children->items[i];
-            rwidth += scale * (con->current.width + 2 * gaps);
-        }
-		rwidth = round(rwidth);
-        double twidth = lwidth + rwidth;
-        if (twidth <= width + 1) {
-			if (config->center_horizontal_if_fits) {
-	            double start = 0.5 * (width - twidth);
-		        return workspace->x + start + lwidth + scale * gaps;
-			}
-        }
-	} else {
-		bool center = layout_modifiers_get_center_vertical(workspace);
-		if (center) {
-			return workspace->y + 0.5 * (height - scale * active->pending.height);
-		}
-		// Center row if space available
-        double lheight = 0, rheight = 0;
-        for (int i = 0; i < active_idx; ++i) {
-			struct sway_container *con = children->items[i];
-            lheight += scale * (con->current.height + 2 * gaps);
-        }
-		lheight = round(lheight);
-        for (int i = active_idx; i < children->length; ++i) {
-			struct sway_container *con = children->items[i];
-            rheight += scale * (con->current.height + 2 * gaps);
-        }
-		rheight = round(rheight);
-        double theight = lheight + rheight;
-        if (theight <= height + 1) {
-			if (config->center_vertical_if_fits) {
-	            double start = 0.5 * (height - theight);
-		        return workspace->y + start + lheight + scale * gaps;
-			}
-        }
-	}
-	if (pin) {
-		return get_active_position_pin(workspace, layout, children, active_idx, gaps, scale, pin);
-	} else {
-		return get_active_position(workspace, layout, children, active_idx, gaps, scale);
-	}
-}
-
-static void arrange_container(struct sway_container *con,
-		bool title_bar, int gaps, struct sway_workspace *workspace);
-
-static enum sway_layout_align_axis layout_alignment_axis(struct sway_workspace *workspace,
-		struct sway_container *container, enum sway_container_layout workspace_layout,
-		enum sway_container_layout container_layout) {
-	enum sway_layout_align_axis axis = container_layout == L_HORIZ ? ALIGN_AXIS_H : ALIGN_AXIS_V;
-	if ((layout_workspace_get_align_axes(workspace) & axis) == ALIGN_AXIS_NONE) {
-		return ALIGN_AXIS_NONE;
-	}
-	if (container_layout == workspace_layout) {
-		return axis;
-	}
-	struct sway_container *aligned = layout_workspace_get_align_container(workspace);
-	return aligned && container->pending.parent == aligned->pending.parent ?
-		axis : ALIGN_AXIS_NONE;
-}
-
-static void arrange_children(struct sway_workspace *workspace,
-		enum sway_container_layout layout, list_t *children,
-		struct sway_container *active, struct wlr_scene_tree *content,
-		int gaps) {
-
-	if (children->length == 0) {
-		return;
-	}
-
-	int active_idx = -1;
-	bool jumping = layout_overview_mode(workspace) == OVERVIEW_JUMP;
-	if (jumping) {
-		for (int i = 0; i < children->length; ++i) {
-			struct sway_container *child = children->items[i];
-			if (!root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
-				continue;
-			}
-			active_idx = i;
-			active = children->items[active_idx];
-			break;
-		}
-	} else {
-		active_idx = list_find(children, active);
-		if (active_idx == -1) {
-			active_idx = 0;
-			active = children->items[active_idx];
-		}
-	}
-	if (active_idx < 0) {
-		return;
-	}
-
-	float scale = layout_scale_enabled(workspace) ? layout_scale_get(workspace) : 1.0f;
-
-	struct sway_container *pin = layout_pin_enabled(workspace) ?
-		layout_pin_get_container(workspace) : NULL;
-
-	enum sway_container_layout workspace_layout = layout_get_type(workspace);
-	if (layout != workspace_layout) {
-		pin = NULL;
-	}
-
-	double offset;
-	if (workspace->gesture.scrolling ||	layout_modifiers_get_reorder(workspace) == REORDER_LAZY || jumping) {
-		offset = layout == L_HORIZ ? active->pending.x : active->pending.y;
-	} else {
-		uint32_t aligned = layout_alignment_axis(workspace, active, workspace_layout, layout);
-		if (aligned != ALIGN_AXIS_NONE) {
-			offset = aligned == ALIGN_AXIS_H ? active->pending.x : active->pending.y;
-		} else if (active->pending.fullscreen_layout == FULLSCREEN_ENABLED && !layout_scale_enabled(workspace)) {
-			struct wlr_box *area = workspace_get_output_area(workspace);
-			offset = layout == L_HORIZ ?
-				(area ? area->x : workspace->output->lx) :
-				(area ? area->y : workspace->output->ly);
-		} else {
-			offset = compute_active_offset(workspace, layout, children, active_idx,
-				workspace->width, workspace->height, gaps, pin);
-			if (pin) {
-				// active may have moved because of pin, recompute
-				active_idx = list_find(children, active);
-				if (active_idx == -1) {
-					active_idx = 0;
-				}
-				active = children->items[active_idx];
-			}
-		}
-	}
-
-	if (layout == L_VERT) {
-		double off = offset;
-		for (int i = active_idx; i < children->length; ++i) {
-			struct sway_container *child = children->items[i];
-			if (jumping && !root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
-				continue;
-			}
-			struct sway_container *parent = child->pending.parent;
-			child->current.y = child->pending.y = off;
-			if (parent) {
-				child->current.x = parent->current.x;
-				child->pending.x = parent->pending.x;
-			} else {
-				child->current.x = child->pending.x = workspace->x + scale * gaps;
-			}
-			arrange_container(child, true, gaps, workspace);
-			off += scale * (child->pending.height + 2 * gaps);
-		}
-		off = offset;
-		for (int i = active_idx - 1; i >= 0; i--) {
-			struct sway_container *child = children->items[i];
-			if (jumping && !root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
-				continue;
-			}
-			struct sway_container *parent = child->pending.parent;
-			off -= scale * (child->pending.height + 2 * gaps);
-			child->current.y = child->pending.y = off;
-			if (parent) {
-				child->current.x = parent->current.x;
-				child->pending.x = parent->pending.x;
-			} else {
-				child->current.x = child->pending.x = workspace->x + scale * gaps;
-			}
-			arrange_container(child, true, gaps, workspace);
-		}
-	} else if (layout == L_HORIZ) {
-		double off = offset;
-		for (int i = active_idx; i < children->length; ++i) {
-			struct sway_container *child = children->items[i];
-			if (jumping && !root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
-				continue;
-			}
-			struct sway_container *parent = child->pending.parent;
-			// Update child for next iteration. Transactions don't re-arrange
-			// the layout (arrange.c:apply_xxx()), so we need to set it here,
-			// otherwise the next call will have the positions wrong and the
-			// offset won't be optimal.
-			child->current.x = child->pending.x = off;
-			if (parent) {
-				child->current.y = parent->current.y;
-				child->pending.y = parent->pending.y;
-			} else {
-				child->current.y = child->pending.y = workspace->y + scale * gaps;
-			}
-			arrange_container(child, true, gaps, workspace);
-			off += scale * (child->pending.width + 2 * gaps);
-		}
-		off = offset;
-		for (int i = active_idx - 1; i >= 0; i--) {
-			struct sway_container *child = children->items[i];
-			if (jumping && !root->filters->container_filter(workspace, child, root->filters->container_filter_data)) {
-				continue;
-			}
-			struct sway_container *parent = child->pending.parent;
-			off -= scale * (child->pending.width + 2 * gaps);
-			child->current.x = child->pending.x = off;
-			if (parent) {
-				child->current.y = parent->current.y;
-				child->pending.y = parent->pending.y;
-			} else {
-				child->current.y = child->pending.y = workspace->y + scale * gaps;
-			}
-			arrange_container(child, true, gaps, workspace);
-		}
-	} else {
-		sway_assert(false, "unreachable");
+		scene_arrange_container(child, true, workspace);
 	}
 }
 
 static void map_to_configure(struct sway_view *view, double content_x, double content_y, double content_width,
 		double content_height, int *cx, int *cy, int *cw, int *ch) {
-	// We need to match what we did in view_configure()
-	*cx = round(content_x);
-	*cy = round(content_y);
-	int ex = round(content_x + content_width);
-	int ey = round(content_y + content_height);
-	*cw = ex - *cx;
-	*ch = ey - *cy;
-#if WLR_HAS_XWAYLAND
-	if (!config->xwayland_output_scale && view->container && view->container->pending.workspace) {
-		struct sway_output *output = view->container->pending.workspace->output;
-		if (output) {
-			struct wlr_output_layout_output *layout_o = wlr_output_layout_get(root->output_layout, output->wlr_output);
-			*cx = round(layout_o->p_x + (*cx - layout_o->x) * layout_o->output->scale);
-			*cy = round(layout_o->p_y + (*cy - layout_o->y) * layout_o->output->scale);
-		}
-	}
-#endif
+	// The same geometry as view_configure()
+	struct wlr_box box;
+	view_get_configure_box(view, content_x, content_y, content_width,
+		content_height, &box);
+	*cx = box.x;
+	*cy = box.y;
+	*cw = box.width;
+	*ch = box.height;
 }
 
 static void animation_update_container(struct sway_container *con) {
@@ -950,128 +397,102 @@ static void animation_update_container(struct sway_container *con) {
 }
 
 static void set_children_positions(struct sway_container *parent, list_t *children,
-		enum sway_container_layout layout, enum sway_animation_type type) {
+		enum sway_container_layout layout,
+		const struct sway_animation_options *options) {
 	for (int i = 0; i < children->length; ++i) {
 		struct sway_container *child = children->items[i];
 		if (layout == L_VERT) {
-			animated_variable_set(&child->animation.y, child->pending.y, type);
+			animated_variable_set(&child->animation.y, child->current.y, options);
 			animated_variable_set_span(&child->animation.y, 0.0);
 			if (parent) {
 				animated_variable_inherit(&child->animation.x, &parent->animation.x);
 			} else {
-				animated_variable_reset(&child->animation.x, child->pending.x);
+				animated_variable_reset(&child->animation.x, child->current.x);
 			}
 		} else {
-			animated_variable_set(&child->animation.x, child->pending.x, type);
+			animated_variable_set(&child->animation.x, child->current.x, options);
 			animated_variable_set_span(&child->animation.x, 0.0);
 			if (parent) {
 				animated_variable_inherit(&child->animation.y, &parent->animation.y);
 			} else {
-				animated_variable_reset(&child->animation.y, child->pending.y);
+				animated_variable_reset(&child->animation.y, child->current.y);
 			}
 		}
 		if (!child->view) {
 			set_children_positions(child, child->current.children,
-				child->current.layout, type);
+				child->current.layout, options);
 		}
 	}
 }
 
 static void set_container_positions(struct sway_container *con, double width,
-		double height, enum sway_animation_type type) {
-	animated_variable_set(&con->animation.x, con->pending.x, type);
-	animated_variable_set(&con->animation.y, con->pending.y, type);
+		double height, const struct sway_animation_options *options) {
+	animated_variable_set(&con->animation.x, con->pending.x, options);
+	animated_variable_set(&con->animation.y, con->pending.y, options);
 	animated_variable_set_span(&con->animation.x, width);
 	animated_variable_set_span(&con->animation.y, height);
 }
 
 static void set_workspace_positions(struct sway_workspace *ws,
-		enum sway_animation_type type) {
+		const struct sway_animation_options *options) {
 	struct sway_container *fs = ws->current.fullscreen;
 	if (fs) {
-		set_container_positions(fs, fs->animation.w.x1, fs->animation.h.x1, type);
+		set_container_positions(fs, fs->animation.w.target, fs->animation.h.target, options);
 	} else {
-		set_children_positions(NULL, ws->tiling, layout_get_type(ws), type);
+		set_children_positions(NULL, ws->tiling, layout_get_type(ws), options);
 	}
 	for (int i = 0; i < ws->floating->length; ++i) {
 		struct sway_container *child = ws->floating->items[i];
 		if (child->current.fullscreen_mode != FULLSCREEN_NONE) {
 			continue;
 		}
-		set_container_positions(child, ws->width, ws->height, type);
+		set_container_positions(child, ws->width, ws->height, options);
 	}
 }
 
-// Finalize the animation positions.
-// save_animation_variables() stores the origin and target positions.
-// But then arrange_root() computes the final positions for every container.
-// animation_set_positions() happens afterwards to set the animation variables
-// for every node, active or not, so the animation can begin.
-static void animation_set_positions(void) {
-	enum sway_animation_type type = animation_get_pending_type();
-	animation_reset_outputs();
-
-	struct sway_container *fs = root->fullscreen_global;
-	if (fs) {
-		set_container_positions(fs, fs->animation.w.x1, fs->animation.h.x1, type);
-	} else {
-		for (int i = 0; i < root->outputs->length; ++i) {
-			struct sway_output *output = root->outputs->items[i];
-			if (!output->enabled) {
-				continue;
-			}
-			for (int j = 0; j < output->workspaces->length; ++j) {
-				struct sway_workspace *ws = output->workspaces->items[j];
-				if (ws->node.destroying) {
-					continue;
-				}
-				set_workspace_positions(ws, type);
-			}
-		}
-	}
-	// animated variables advance with every output, and they may belong to any
-	// output, so when there are any variables left animating, we need to add
-	// all outputs to the animation, so we make sure the animation finishes.
-	if (animated_variables_count() > 0) {
-		animation_add_all_outputs();
-	}
+// A filtered container is not part of the scene graph, but it is kept there
+// until its fade out animation ends.
+static bool container_filtered(struct sway_container *con) {
+	return con->current.filtered && !con->animation.a.animating;
 }
 
+// Whether the container should be left out of the scene graph
+static bool container_hidden(struct sway_workspace *workspace,
+		struct sway_container *con) {
+	if (container_filtered(con)) {
+		return true;
+	}
+	// While the workspace is panning, only show what is in its viewport,
+	// regardless of the active filter.
+	return workspace && workspace_is_panning(workspace) &&
+		!workspace_container_visible(workspace, con);
+}
+
+// The opacity of a container: filtered containers fade out
+static float container_state_alpha(const struct sway_container_state *state) {
+	return state->filtered ? 0.0f : state->alpha;
+}
+
+#if WLR_HAS_XWAYLAND
 static bool container_animating(struct sway_container *con) {
 	return con->animation.x.animating || con->animation.y.animating ||
 		con->animation.w.animating || con->animation.h.animating ||
 		con->animation.a.animating;
 }
-
-bool transaction_delays_destruction(struct sway_transaction *transaction) {
-	for (int i = 0; i < transaction->instructions->length; ++i) {
-		struct sway_transaction_instruction *instruction =
-			transaction->instructions->items[i];
-		struct sway_node *node = instruction->node;
-		if (node->type == N_CONTAINER && node->destroying &&
-				container_animating(node->sway_container)) {
-			return true;
-		}
-	}
-	return false;
-}
+#endif
 
 static void animate_children(struct sway_workspace *workspace,
 		enum sway_container_layout layout, list_t *children,
-		struct wlr_scene_tree *content);
+		struct wlr_scene_tree *content, double base_x, double base_y);
 
 static void animate_view(struct sway_container *con,
 		double dwidth, double dheight, bool title_bar, int gaps,
 		struct sway_workspace *workspace) {
-	if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
-		wlr_scene_node_set_enabled(&con->scene_tree->node, false);
-		return;
-	}
 	// this container might have previously been in the scratchpad,
 	// make sure it's enabled for viewing
 	wlr_scene_node_set_enabled(&con->scene_tree->node, true);
 
-	double scale = workspace->animation.s.xt;
+	double scale = layout_transform_workspace_scale(workspace, true);
 	double width = scale * dwidth;
 	double height = scale * dheight;
 
@@ -1143,13 +564,20 @@ static void animate_view(struct sway_container *con,
 		double ratio = root->width >= root->height ?
 			h / (h + 2 * size * scale) :
 			w / (w + 2 * size * scale);
-		// Coordinates relative to center
-		double x = 0.5 * root->width - con->animation.x.xt;
-		double y = 0.5 * root->height - con->animation.y.xt;
-		double proj_x = 0.5 * root->width - x / ratio;
-		double proj_y = 0.5 * root->height - y / ratio;
-		sx = decoration->node.x + proj_x - con->animation.x.xt;
-		sy = decoration->node.y + proj_y - con->animation.y.xt;
+		double gx, gy;
+		wlr_scene_node_coords(&decoration->node, &gx, &gy);
+		// The light is at the center of root, and we want to compute the shadow
+		// for the container in screen space
+		double cx = gx, cy = gy;
+		layout_overview_workspaces_global_to_screen(workspace, &cx, &cy);
+		const double light_x = root->x + 0.5 * root->width;
+		const double light_y = root->y + 0.5 * root->height;
+		double proj_x = light_x - (light_x - cx) / ratio;
+		double proj_y = light_y - (light_y - cy) / ratio;
+		// Back to global coordinates
+		layout_overview_workspaces_screen_to_global(workspace, &proj_x, &proj_y);
+		sx = decoration->node.x + proj_x - gx;
+		sy = decoration->node.y + proj_y - gy;
 		sw = width / ratio;
 		sh = height / ratio;
 	} else {
@@ -1160,11 +588,18 @@ static void animate_view(struct sway_container *con,
 	}
 	wlr_scene_node_set_position(&shadow->node, sx, sy);
 
+	// The shadow is a separate scene node, it needs to fade with a container
+	// that is appearing or disappearing.
+	const struct sway_animated_variable *fade = &con->animation.a;
+	const double opaque = fmax(fade->origin, fade->target);
+	const float shadow_alpha = fade->animating && opaque > 0.0 &&
+		(fade->origin == 0.0 || fade->target == 0.0) ?
+		fmin(fmax(fade->value / opaque, 0.0), 1.0) : 1.0f;
 	float shadow_color[4] = {
-		con->pending.decoration.shadow_color_r,
-		con->pending.decoration.shadow_color_g,
-		con->pending.decoration.shadow_color_b,
-		con->pending.decoration.shadow_color_a,
+		con->pending.decoration.shadow_color_r * shadow_alpha,
+		con->pending.decoration.shadow_color_g * shadow_alpha,
+		con->pending.decoration.shadow_color_b * shadow_alpha,
+		con->pending.decoration.shadow_color_a * shadow_alpha,
 	};
 	wlr_scene_shadow_set_properties(shadow, sw, sh,
 		con->pending.decoration.shadow, con->pending.decoration.shadow_dynamic,
@@ -1208,22 +643,34 @@ static void animate_view(struct sway_container *con,
 		map_to_configure(con->view, con->old_content.x, con->old_content.y,
 			con->old_content.width, con->old_content.height,
 			&ocx, &ocy, &ocw, &och);
-		if (!container_animating(con) &&
-			(pcx != ocx || pcy != ocy || pcw != ocw || pch != och)) {
+		// The position on screen also changes when the workspace scale changes
+		struct wlr_xwayland_surface *xsurface = con->view->wlr_xwayland_surface;
+		const bool moved = xsurface && (pcx != xsurface->x || pcy != xsurface->y);
+		const bool panning = workspace->animation.pan_x.animating ||
+			workspace->animation.pan_y.animating;
+		// The viewport moves every view, so wait until it stops
+		if (!container_animating(con) && !panning &&
+			(pcx != ocx || pcy != ocy || pcw != ocw || pch != och || moved)) {
 			view_configure(con->view, con->pending.content_x, con->pending.content_y,
 				con->pending.content_width, con->pending.content_height);
 			con->current.content_x = con->pending.content_x;
 			con->current.content_y = con->pending.content_y;
 			con->current.content_width = con->pending.content_width;
 			con->current.content_height = con->pending.content_height;
+			// Update old_content so we don't re-configure in the next frame:
+			// this function is called for every frame of any animation
+			con->old_content.x = con->pending.content_x;
+			con->old_content.y = con->pending.content_y;
+			con->old_content.width = con->pending.content_width;
+			con->old_content.height = con->pending.content_height;
 		}
 	}
 #endif
 
 	struct sway_animated_variable *a = &con->animation.a;
-	if (a->x0 != a->x1) {
+	if (a->origin != a->target) {
 		const float old_alpha = con->pending.alpha;
-		con->pending.alpha = a->xt;
+		con->pending.alpha = a->value;
 		output_configure_scene(NULL, &con->scene_tree->node, con->pending.alpha);
 		container_update(con);
 		con->pending.alpha = old_alpha;
@@ -1232,9 +679,9 @@ static void animate_view(struct sway_container *con,
 	view_reconfigure(con->view);
 }
 
-static void arrange_container(struct sway_container *con,
-		bool title_bar, int gaps, struct sway_workspace *workspace) {
-	if (con->view && !root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+static void scene_arrange_container(struct sway_container *con,
+		bool title_bar, struct sway_workspace *workspace) {
+	if (con->view && container_hidden(workspace, con)) {
 		wlr_scene_node_set_enabled(&con->scene_tree->node, false);
 		return;
 	}
@@ -1248,8 +695,7 @@ static void arrange_container(struct sway_container *con,
 			wlr_scene_node_set_enabled(&con->title_bar.tree->node, false);
 		}
 
-		arrange_children(workspace, con->current.layout, con->current.children,
-			con->current.focused_inactive_child, con->content_tree, gaps);
+		scene_arrange_children(workspace, con->current.children);
 	} else if (layout_overview_mode(workspace) == OVERVIEW_JUMP) {
 		layout_container_jump_decoration_apply_scale(con);
 	}
@@ -1257,8 +703,8 @@ static void arrange_container(struct sway_container *con,
 
 static void animate_container(struct sway_container *con,
 		double dwidth, double dheight, bool title_bar, int gaps,
-		struct sway_workspace *workspace) {
-	if (!root->filters->container_filter(workspace, con, root->filters->container_filter_data)) {
+		struct sway_workspace *workspace, double base_x, double base_y) {
+	if (container_hidden(workspace, con)) {
 		wlr_scene_node_set_enabled(&con->scene_tree->node, false);
 		return;
 	}
@@ -1266,13 +712,9 @@ static void animate_container(struct sway_container *con,
 	if (con->view) {
 		animate_view(con, dwidth, dheight, title_bar, gaps, workspace);
 	} else {
-		animate_children(workspace, con->current.layout, con->current.children, con->content_tree);
+		animate_children(workspace, con->current.layout, con->current.children,
+			con->content_tree, base_x, base_y);
 	}
-}
-
-static int container_get_gaps(struct sway_container *con) {
-	struct sway_workspace *ws = con->current.workspace;
-	return ws->gaps_inner;
 }
 
 static void arrange_fullscreen(struct wlr_scene_tree *tree,
@@ -1286,7 +728,8 @@ static void arrange_fullscreen(struct wlr_scene_tree *tree,
 		wlr_scene_node_set_enabled(&fs->shadow->node, false);
 	} else {
 		fs_node = &fs->scene_tree->node;
-		arrange_container(fs, true, container_get_gaps(fs), fs->current.workspace);
+		container_clear_clip(fs);
+		scene_arrange_container(fs, true, fs->current.workspace);
 	}
 
 	if (ws) {
@@ -1323,36 +766,23 @@ static void animate_fullscreen(struct wlr_scene_tree *tree,
 		return;
 	}
 	animation_update_container(fs);
-	const double fx = fs->animation.x.xt;
-	const double fy = fs->animation.y.xt;
+	const double fx = fs->animation.x.value;
+	const double fy = fs->animation.y.value;
 	if (ws) {
 		struct sway_output *output = ws->output;
 		// The container moves with its workspace layer, but the background of
 		// the output does not, so pan it too.
 		const double pan = workspace_switch_offset(ws);
 		wlr_scene_node_set_position(&output->fullscreen_background->node, fx - output->lx, fy + pan - output->ly);
-		wlr_scene_rect_set_size(output->fullscreen_background, fs->animation.w.xt, fs->animation.h.xt);
+		wlr_scene_rect_set_size(output->fullscreen_background, fs->animation.w.value, fs->animation.h.value);
 		wlr_scene_node_set_position(fs_node, fx - output->lx, fy - output->ly);
 		wlr_scene_node_set_position(&fs->view->output_handler->node, fx - output->lx, fy - output->ly);
 	} else {
 		wlr_scene_node_set_position(fs_node, fx, fy);
 		wlr_scene_node_set_position(&fs->view->output_handler->node, fx, fy);
 	}
-	wlr_scene_buffer_set_dest_size(fs->view->output_handler, fs->animation.w.xt, fs->animation.h.xt);
+	wlr_scene_buffer_set_dest_size(fs->view->output_handler, fs->animation.w.value, fs->animation.h.value);
 	view_reconfigure(fs->view);
-}
-
-static void scaled_floating_position(struct sway_workspace *ws, double scale,
-		const double x_in, const double y_in, double *x_out, double *y_out) {
-	struct wlr_box *area = workspace_get_output_area(ws);
-	const double wox = area ? area->x : ws->output->lx;
-	const double woy = area ? area->y : ws->output->ly;
-	const double wow = area ? area->width : ws->output->width;
-	const double woh = area ? area->height : ws->output->height;
-	const double minx = wox + 0.5 * (1.0 - scale) * wow;
-	const double miny = woy + 0.5 * (1.0 - scale) * woh;
-	*x_out = minx + scale * (x_in - wox);
-	*y_out = miny + scale * (y_in - woy);
 }
 
 // Apply the switch animation offset directly to the layers that hold the
@@ -1361,8 +791,10 @@ static void workspace_place_layers(struct sway_workspace *ws) {
 	struct wlr_box *area = workspace_get_output_usable_area(ws);
 	struct side_gaps *gaps = &ws->current_gaps;
 	const double pan = workspace_switch_offset(ws);
+	const double scale = layout_transform_workspace_scale(ws, true);
 	wlr_scene_node_set_position(&ws->layers.tiling->node,
-		gaps->left + area->x, gaps->top + area->y + pan);
+		gaps->left + area->x + scale * ws->animation.pan_x.value,
+		gaps->top + area->y + pan + scale * ws->animation.pan_y.value);
 	wlr_scene_node_set_position(&ws->layers.fullscreen->node, 0.0, pan);
 }
 
@@ -1377,15 +809,57 @@ static double workspace_floating_pan(struct sway_workspace *ws,
 	return workspace_switch_offset(ws);
 }
 
+// Is the floating container clipped to the output of its workspace?
+static bool floating_clipped(struct sway_workspace *ws, struct sway_container *con) {
+	if (con->dragging) {
+		return false;
+	}
+	if (!layout_locked(ws)) {
+		return true;
+	}
+	return ws->pan.x != 0.0 || ws->pan.y != 0.0 ||
+		ws->animation.pan_x.value != 0.0 || ws->animation.pan_y.value != 0.0 ||
+		!workspace_container_visible(ws, con);
+}
+
+// In infinite canvas mode, floating containers can be anywhere on their workspace,
+// so they are clipped to its output and virtual output, like tiled containers are
+// through the layer of their workspace.
+static void floating_set_clip(struct sway_workspace *ws, struct sway_container *con) {
+	struct wlr_scene_node *node = &con->scene_tree->node;
+	struct sway_output *output = ws->output;
+	const bool clipped = output && floating_clipped(ws, con);
+	wlr_scene_node_info_set_output(node, clipped ||
+		(output && layout_overview_workspaces_enabled()) ? output->wlr_output : NULL);
+	wlr_scene_node_info_set_output_box(node,
+		clipped ? workspace_get_output_area(ws) : NULL);
+}
+
+// Place a floating container in the scene, at its animated position
+static void floating_set_position(struct sway_workspace *ws, struct sway_container *con) {
+	const double pan = workspace_floating_pan(ws, con);
+	struct sway_layout_transform transform;
+	layout_transform_container_get(con, true, &transform);
+	wlr_scene_node_set_position(&con->scene_tree->node,
+		layout_transform_x(&transform, con->animation.x.value),
+		layout_transform_y(&transform, con->animation.y.value) + pan);
+}
+
+// Containers that are floating on top have their own layer above the other
+// floating containers. Within a layer, focus decides the order.
+static struct wlr_scene_tree *floating_layer(struct sway_container *floater) {
+	return floater->floating_on_top ? root->layers.floating_top : root->layers.floating;
+}
+
 static void arrange_workspace_floating(struct sway_workspace *ws) {
 	for (int i = 0; i < ws->current.floating->length; i++) {
 		struct sway_container *floater = ws->current.floating->items[i];
-		struct wlr_scene_tree *layer = root->layers.floating;
+		struct wlr_scene_tree *layer = floating_layer(floater);
 
 		if (floater->current.fullscreen_mode != FULLSCREEN_NONE) {
 			continue;
 		}
-		if (!root->filters->container_filter(ws, floater, root->filters->container_filter_data)) {
+		if (container_hidden(ws, floater)) {
 			wlr_scene_node_set_enabled(&floater->scene_tree->node, false);
 			continue;
 		}
@@ -1421,19 +895,9 @@ static void arrange_workspace_floating(struct sway_workspace *ws) {
 		wlr_scene_node_set_enabled(&floater->scene_tree->node, true);
 		wlr_scene_node_set_enabled(&floater->decoration.tree->node, true);
 
-		arrange_container(floater, true, ws->gaps_inner, ws);
-		const double pan = workspace_floating_pan(ws, floater);
-		// Correct position when scaled
-		if (layout_scale_enabled(ws)) {
-			double x, y;
-			const float scale = layout_scale_get(ws);
-			scaled_floating_position(ws, scale, floater->animation.x.xt,
-				floater->animation.y.xt + pan, &x, &y);
-			wlr_scene_node_set_position(&floater->scene_tree->node, x, y);
-		} else {
-			wlr_scene_node_set_position(&floater->scene_tree->node,
-				floater->animation.x.xt, floater->animation.y.xt + pan);
-		}
+		scene_arrange_container(floater, true, ws);
+		floating_set_clip(ws, floater);
+		floating_set_position(ws, floater);
 	}
 }
 
@@ -1447,30 +911,11 @@ static void animate_workspace_floating(struct sway_workspace *ws) {
 		if (child->current.fullscreen_mode != FULLSCREEN_NONE) {
 			continue;
 		}
-		if (!root->filters->container_filter(ws, child, root->filters->container_filter_data)) {
-			continue;
-		}
-		// If the workspaces overview is enabled, make sure floating windows only
-		// show in the output corresponding to their workspace.
-		if (layout_overview_workspaces_enabled()) {
-			child->scene_tree->node.info.wlr_output = ws->output->wlr_output;
-		} else {
-			child->scene_tree->node.info.wlr_output = NULL;
-		}
+		floating_set_clip(ws, child);
 		animation_update_container(child);
-		const double pan = workspace_floating_pan(ws, child);
-		if (layout_scale_enabled(ws)) {
-			double x, y;
-			const float scale = layout_scale_get(ws);
-			scaled_floating_position(ws, scale, child->animation.x.xt,
-				child->animation.y.xt + pan, &x, &y);
-			wlr_scene_node_set_position(&child->scene_tree->node, x, y);
-		} else {
-			wlr_scene_node_set_position(&child->scene_tree->node,
-				child->animation.x.xt, child->animation.y.xt + pan);
-		}
-		animate_container(child, child->animation.w.xt, child->animation.h.xt,
-			true, ws->gaps_inner, ws);
+		floating_set_position(ws, child);
+		animate_container(child, child->animation.w.value, child->animation.h.value,
+			true, ws->gaps_inner, ws, 0.0, 0.0);
 	}
 }
 
@@ -1480,104 +925,13 @@ static void arrange_workspace_tiling(struct sway_workspace *ws,
 		return;
 	}
 	if (ws->current.fullscreen) {
-		// When there is a full screen container, don't arrange tiling ones, or
-		// its coodinates will change.
+		// The tiling containers are not shown when there is a full screen one
 		return;
 	}
-	arrange_children(ws, layout_get_type(ws), ws->tiling,
-		ws->current.focused_inactive_child, ws->layers.tiling, ws->gaps_inner);
+	scene_arrange_children(ws, ws->tiling);
 	struct sway_container *pin = layout_pin_enabled(ws) ? layout_pin_get_container(ws) : NULL;
 	if (pin) {
 		wlr_scene_node_raise_to_top(&pin->scene_tree->node);
-	}
-}
-
-static void workspace_arrange_container_save_data(struct sway_container *con) {
-	con->arrange_data.x = con->current.x;
-	con->arrange_data.y = con->current.y;
-	con->arrange_data.width = con->current.width;
-	con->arrange_data.height = con->current.height;
-}
-
-static void workspace_arrange_container_restore_data(struct sway_container *con) {
-	con->current.x = con->arrange_data.x;
-	con->current.y = con->arrange_data.y;
-	con->current.width = con->arrange_data.width;
-	con->current.height = con->arrange_data.height;
-}
-
-// Sync the current state of a container with its pending state, the same
-// way a transaction commit does (apply_container_state()), so the
-// arrangement uses the final sizes and tree.
-static void workspace_arrange_container_apply_data(struct sway_seat *seat,
-		struct sway_container *con) {
-	con->current.x = con->pending.x;
-	con->current.y = con->pending.y;
-	con->current.width = con->pending.width;
-	con->current.height = con->pending.height;
-	con->current.layout = con->pending.layout;
-	if (con->view) {
-		return;
-	}
-	list_free(con->current.children);
-	con->current.children = create_list();
-	list_cat(con->current.children, con->pending.children);
-	struct sway_node *focus =
-		seat_get_active_tiling_child(seat, &con->node);
-	con->current.focused_inactive_child = focus ? focus->sway_container : NULL;
-}
-
-static void workspace_arrange_container_apply(struct sway_seat *seat,
-		struct sway_container *con) {
-	workspace_arrange_container_save_data(con);
-	workspace_arrange_container_apply_data(seat, con);
-	if (!con->view) {
-		for (int i = 0; i < con->pending.children->length; ++i) {
-			struct sway_container *child = con->pending.children->items[i];
-			workspace_arrange_container_save_data(child);
-			workspace_arrange_container_apply(seat, child);
-		}
-	}
-}
-
-static void workspace_arrange_container_restore(struct sway_seat *seat,
-		struct sway_container *con) {
-	workspace_arrange_container_restore_data(con);
-	if (!con->view) {
-		for (int i = 0; i < con->pending.children->length; ++i) {
-			struct sway_container *child = con->pending.children->items[i];
-			workspace_arrange_container_restore(seat, child);
-		}
-	}
-}
-
-void transaction_workspace_arrange(struct sway_workspace *ws) {
-	if (!ws || !ws->output || ws->node.destroying || ws->fullscreen) {
-		return;
-	}
-	struct sway_seat *seat = input_manager_current_seat();
-	for (int i = 0; i < ws->tiling->length; ++i) {
-		workspace_arrange_container_apply(seat, ws->tiling->items[i]);
-	}
-	for (int i = 0; i < ws->floating->length; ++i) {
-		workspace_arrange_container_apply(seat, ws->floating->items[i]);
-	}
-
-	struct sway_container *active =
-		seat_get_focus_inactive_tiling(seat, ws);
-	if (active) {
-		while (active->pending.parent) {
-			active = active->pending.parent;
-		}
-	}
-	arrange_children(ws, layout_get_type(ws), ws->tiling, active,
-		ws->layers.tiling, ws->gaps_inner);
-
-	for (int i = 0; i < ws->tiling->length; ++i) {
-		workspace_arrange_container_restore(seat, ws->tiling->items[i]);
-	}
-	for (int i = 0; i < ws->floating->length; ++i) {
-		workspace_arrange_container_restore(seat, ws->floating->items[i]);
 	}
 }
 
@@ -1585,7 +939,7 @@ static void animate_workspace_tiling(struct sway_workspace *ws) {
 	if (ws->tiling->length == 0) {
 		return;
 	}
-	animate_children(ws, layout_get_type(ws), ws->tiling, ws->layers.tiling);
+	animate_children(ws, layout_get_type(ws), ws->tiling, ws->layers.tiling, ws->x, ws->y);
 }
 
 static void disable_workspace(struct sway_workspace *ws) {
@@ -1601,7 +955,7 @@ static void disable_workspace(struct sway_workspace *ws) {
 
 	for (int i = 0; i < ws->current.floating->length; i++) {
 		struct sway_container *floater = ws->current.floating->items[i];
-		wlr_scene_node_reparent(&floater->scene_tree->node, root->layers.floating);
+		wlr_scene_node_reparent(&floater->scene_tree->node, floating_layer(floater));
 		disable_container(floater);
 		wlr_scene_node_set_enabled(&floater->scene_tree->node, false);
 	}
@@ -1611,8 +965,8 @@ static void layer_surface_resize_iterator(struct wlr_scene_buffer *buffer,
 		int sx, int sy, void *user_data) {
 	struct sway_layer_surface *surface = user_data;
 	const double total_scale = 1.0;
-	const double wscale = surface->animation.w.xt > 0.0 ? surface->animation.w.xt / fmax(1.0, surface->animation.w.x1) : 0.0;
-	const double hscale = surface->animation.h.xt > 0.0 ? surface->animation.h.xt / fmax(1.0, surface->animation.h.x1) : 0.0;
+	const double wscale = surface->animation.w.value > 0.0 ? surface->animation.w.value / fmax(1.0, surface->animation.w.target) : 0.0;
+	const double hscale = surface->animation.h.value > 0.0 ? surface->animation.h.value / fmax(1.0, surface->animation.h.target) : 0.0;
 	struct wlr_scene_surface *scene_surface = wlr_scene_surface_try_from_buffer(buffer);
 	wlr_scene_surface_resize(scene_surface, total_scale, wscale, hscale, 0.0f, 0.0f);
 }
@@ -1621,22 +975,22 @@ static void layer_popup_resize_iterator(struct wlr_scene_buffer *buffer,
 		int sx, int sy, void *user_data) {
 	struct sway_layer_popup *popup = user_data;
 	const double total_scale = 1.0;
-	const double width = fmax(1.0, popup->animation.w.xt);
-	const double height = fmax(1.0, popup->animation.h.xt);
-	const double wscale = width / fmax(1.0, popup->animation.w.x1);
-	const double hscale = height / fmax(1.0, popup->animation.h.x1);
+	const double width = fmax(1.0, popup->animation.w.value);
+	const double height = fmax(1.0, popup->animation.h.value);
+	const double wscale = width / fmax(1.0, popup->animation.w.target);
+	const double hscale = height / fmax(1.0, popup->animation.h.target);
 	struct wlr_scene_surface *scene_surface = wlr_scene_surface_try_from_buffer(buffer);
 	wlr_scene_surface_resize(scene_surface, total_scale, wscale, hscale, 0.0f, 0.0f);
 	double x, y;
 	if (popup->toplevel->layer_surface->current.desired_height == 0) {
-		x = popup->pending.x >= popup->toplevel->pending.x ? 0.0: popup->animation.w.x1 - width;
+		x = popup->pending.x >= popup->toplevel->pending.x ? 0.0: popup->animation.w.target - width;
 	} else {
-		x = 0.5 * (popup->animation.w.x1 - width);
+		x = 0.5 * (popup->animation.w.target - width);
 	}
 	if (popup->toplevel->layer_surface->current.desired_width == 0) {
-		y = popup->pending.y >= popup->toplevel->pending.y ? 0.0 : popup->animation.h.x1 - height;
+		y = popup->pending.y >= popup->toplevel->pending.y ? 0.0 : popup->animation.h.target - height;
 	} else {
-		y = 0.5 * (popup->animation.h.x1 - height);
+		y = 0.5 * (popup->animation.h.target - height);
 	}
 	wlr_scene_node_set_position(&buffer->node, x, y);
 }
@@ -1660,15 +1014,15 @@ static void animate_layer(struct wlr_scene_tree *tree,
 			continue;
 		}
 
-		if (surface->animation.w.x1 != 0.0 && surface->animation.h.x1 != 0.0) {
+		if (surface->animation.w.target != 0.0 && surface->animation.h.target != 0.0) {
 			wlr_scene_node_for_each_buffer(&surface->tree->node, layer_surface_resize_iterator, surface);
 		} else {
-			surface->animation.w.xt = surface->layer_surface->current.desired_width;
-			surface->animation.h.xt = surface->layer_surface->current.desired_height;
+			surface->animation.w.value = surface->layer_surface->current.desired_width;
+			surface->animation.h.value = surface->layer_surface->current.desired_height;
 		}
 		struct wlr_box box = {0};
 		wlr_scene_layer_surface_v1_get_box(surface->scene, full_area, usable_area,
-			surface->animation.w.xt, surface->animation.h.xt, &box);
+			surface->animation.w.value, surface->animation.h.value, &box);
 		wlr_scene_node_set_position(&surface->scene->tree->node, box.x, box.y);
 
 		for (int i = 0; i < surface->layer_popups->length; ++i) {
@@ -1695,9 +1049,22 @@ static void animate_layers(struct sway_output *output) {
 	animate_layer(output->layers.shell_background, &full_area, &usable_area, false);
 }
 
-static void arrange_output(struct sway_output *output) {
+// Enable fullscreen mode and its background regardless of the fullscreen state
+// of the active workspace: a workspace switch animation needs them when any of
+// the workspaces is in full screen mode.
+static bool output_fullscreen_panning(struct sway_output *output) {
+	for (int i = 0; i < output->workspaces->length; ++i) {
+		struct sway_workspace *workspace = output->workspaces->items[i];
+		if (workspace_is_panning(workspace) && workspace->current.fullscreen) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void scene_arrange_output(struct sway_output *output) {
 	arrange_layers(output);
-	bool output_fs = root->filters->output_fullscreen_filter(output, root->filters->output_fullscreen_filter_data);
+	bool output_fs = output_fullscreen_panning(output);
 	bool split_fs = output_fullscreen_needs_background(output);
 	for (int i = 0; i < output->current.workspaces->length; i++) {
 		struct sway_workspace *child = output->current.workspaces->items[i];
@@ -1705,23 +1072,29 @@ static void arrange_output(struct sway_output *output) {
 		if (!child || child->node.destroying) {
 			continue;
 		}
-		bool activated = root->filters->workspace_filter(child, root->filters->workspace_filter_data);
+		bool activated = filter_workspace_enabled(child);
 
 		wlr_scene_node_reparent(&child->layers.tiling->node, output->layers.tiling);
 		wlr_scene_node_reparent(&child->layers.fullscreen->node, output->layers.fullscreen);
+		// Tiled containers are clipped to the virtual output of their workspace
+		wlr_scene_node_info_set_output_box(&child->layers.tiling->node,
+			workspace_get_output_area(child));
 
-		bool floating = root->filters->workspace_floating_filter(child, root->filters->workspace_floating_filter_data);
-		bool tiling = root->filters->workspace_tiling_filter(child, root->filters->workspace_tiling_filter_data);
+		// Containers that are not enabled are all filtered: they don't need
+		// to be arranged, and they hide when they finish fading out.
+		bool floating = filter_workspace_floating_enabled(child);
+		bool tiling = filter_workspace_tiling_enabled(child);
 
 		for (int i = 0; i < child->current.floating->length; i++) {
 			struct sway_container *floater = child->current.floating->items[i];
-			wlr_scene_node_reparent(&floater->scene_tree->node, root->layers.floating);
-			wlr_scene_node_set_enabled(&floater->scene_tree->node, activated && floating);
+			wlr_scene_node_reparent(&floater->scene_tree->node, floating_layer(floater));
+			wlr_scene_node_set_enabled(&floater->scene_tree->node,
+				activated && !container_filtered(floater));
 		}
 
 		if (activated) {
 			struct sway_container *fs = child->current.fullscreen;
-			wlr_scene_node_set_enabled(&child->layers.tiling->node, !fs && tiling);
+			wlr_scene_node_set_enabled(&child->layers.tiling->node, !fs);
 			wlr_scene_node_set_enabled(&child->layers.fullscreen->node, fs);
 
 			if (split_fs || output_fs) {
@@ -1781,13 +1154,14 @@ static void arrange_output(struct sway_output *output) {
 static void animate_output(struct sway_output *output) {
 	animate_layers(output);
 
+	bool background = false;
 	for (int i = 0; i < output->current.workspaces->length; i++) {
 		struct sway_workspace *child = output->current.workspaces->items[i];
 
 		if (!child || child->node.destroying) {
 			continue;
 		}
-		bool activated = root->filters->workspace_filter(child, root->filters->workspace_filter_data);
+		bool activated = filter_workspace_enabled(child);
 
 		// Se the positions of every workspace layers in case there is a switch
 		workspace_place_layers(child);
@@ -1798,25 +1172,18 @@ static void animate_output(struct sway_output *output) {
 			continue;
 		}
 
+		// Filtered containers hide themselves
 		struct sway_container *fs = child->current.fullscreen;
-		bool floating = root->filters->workspace_floating_filter(child, root->filters->workspace_floating_filter_data);
-
 		if (fs) {
-			if (floating) {
-				animate_workspace_floating(child);
-			}
+			animate_workspace_floating(child);
 			animate_fullscreen(child->layers.fullscreen, fs, child);
+			background = true;
 		} else {
-			bool tiling = root->filters->workspace_tiling_filter(child, root->filters->workspace_tiling_filter_data);
-
-			if (tiling) {
-				animate_workspace_tiling(child);
-			}
-			if (floating) {
-				animate_workspace_floating(child);
-			}
+			animate_workspace_tiling(child);
+			animate_workspace_floating(child);
 		}
 	}
+	wlr_scene_node_set_enabled(&output->fullscreen_background->node, background);
 }
 
 void arrange_popups(struct wlr_scene_tree *popups) {
@@ -1833,13 +1200,14 @@ void arrange_popups(struct wlr_scene_tree *popups) {
 	}
 }
 
-static void arrange_root(struct sway_root *root) {
+static void scene_arrange_root(struct sway_root *root) {
 	struct sway_container *fs = root->fullscreen_global;
 
 	wlr_scene_node_set_enabled(&root->layers.shell_background->node, !fs);
 	wlr_scene_node_set_enabled(&root->layers.shell_bottom->node, !fs);
 	wlr_scene_node_set_enabled(&root->layers.tiling->node, !fs);
 	wlr_scene_node_set_enabled(&root->layers.floating->node, !fs);
+	wlr_scene_node_set_enabled(&root->layers.floating_top->node, !fs);
 	wlr_scene_node_set_enabled(&root->layers.shell_top->node, !fs);
 	wlr_scene_node_set_enabled(&root->layers.fullscreen->node, !fs);
 
@@ -1854,8 +1222,7 @@ static void arrange_root(struct sway_root *root) {
 	if (fs) {
 		for (int i = 0; i < root->outputs->length; i++) {
 			struct sway_output *output = root->outputs->items[i];
-			if (!output->enabled || !output->wlr_output->enabled ||
-				!root->filters->output_filter(output, root->filters->output_filter_data)) {
+			if (!output->enabled || !output->wlr_output->enabled) {
 				continue;
 			}
 			struct sway_workspace *ws = output->current.active_workspace;
@@ -1878,8 +1245,7 @@ static void arrange_root(struct sway_root *root) {
 	} else {
 		for (int i = 0; i < root->outputs->length; i++) {
 			struct sway_output *output = root->outputs->items[i];
-			if (!output->enabled || !output->wlr_output->enabled ||
-				!root->filters->output_filter(output, root->filters->output_filter_data)) {
+			if (!output->enabled || !output->wlr_output->enabled) {
 				continue;
 			}
 
@@ -1906,7 +1272,7 @@ static void arrange_root(struct sway_root *root) {
 			wlr_scene_node_set_enabled(&output->layers.shell_top->node, output->layer_shell_mask & LAYER_SHELL_TOP);
 			wlr_scene_node_set_enabled(&output->layers.shell_overlay->node, output->layer_shell_mask & LAYER_SHELL_OVERLAY);
 
-			arrange_output(output);
+			scene_arrange_output(output);
 		}
 	}
 
@@ -1921,57 +1287,75 @@ static void arrange_root(struct sway_root *root) {
 	arrange_popups(root->layers.popup);
 }
 
-static void animate_root(struct sway_root *root) {
-	struct sway_container *fs = root->fullscreen_global;
+static void animate_unmapped_views(void) {
+	for (int i = 0; i < root->unmapped_views->length; ++i) {
+		struct sway_view *view = root->unmapped_views->items[i];
+		struct sway_container *container = view->container;
+		if (!container) {
+			continue;
+		}
+		struct sway_animated_variable *a = &container->animation.a;
+		const float old_alpha = container->pending.alpha;
+		if (a->origin != a->target) {
+			container->pending.alpha = a->value;
+		}
+		const float alpha = container->pending.alpha;
+		container_update(container);
+		// Fade the saved content of the view
+		output_configure_scene(NULL, &container->scene_tree->node, alpha);
+		container->pending.alpha = old_alpha;
+		// container_update() fades the borders, but the shadow is a separate
+		// scene node, so it needs to be faded too.
+		struct wlr_scene_shadow *shadow = container->shadow;
+		if (shadow && shadow->enabled) {
+			float color[4] = {
+				container->pending.decoration.shadow_color_r * alpha,
+				container->pending.decoration.shadow_color_g * alpha,
+				container->pending.decoration.shadow_color_b * alpha,
+				container->pending.decoration.shadow_color_a * alpha,
+			};
+			wlr_scene_shadow_set_properties(shadow, shadow->width,
+				shadow->height, true, shadow->dynamic, shadow->size,
+				shadow->blur, shadow->offset, color);
+		}
+		view_reconfigure(view);
+	}
+}
 
+void transaction_animate_output(struct sway_output *output) {
+	struct sway_container *fs = root->fullscreen_global;
+	if (fs) {
+		animate_fullscreen(root->layers.fullscreen_global, fs, NULL);
+	} else if (output->enabled && output->wlr_output->enabled) {
+		animate_output(output);
+	}
+	animate_unmapped_views();
+	arrange_popups(root->layers.popup);
+}
+
+void transaction_animate_outputs(void) {
+	struct sway_container *fs = root->fullscreen_global;
 	if (fs) {
 		animate_fullscreen(root->layers.fullscreen_global, fs, NULL);
 	} else {
-		// When called from a per-output render path, only animate the
-		// output currently being rendered. This avoids O(N²) work where
-		// each output's render re-animates all other outputs.
-		struct wlr_output *cur = animation_get_current_output();
-		if (cur && cur->data) {
-			struct sway_output *output = cur->data;
-			if (output->enabled && output->wlr_output->enabled &&
-				root->filters->output_filter(output, root->filters->output_filter_data)) {
-				animate_output(output);
-			}
-		} else {
-			for (int i = 0; i < root->outputs->length; i++) {
-				struct sway_output *output = root->outputs->items[i];
-				if (!output->enabled || !output->wlr_output->enabled ||
-					!root->filters->output_filter(output, root->filters->output_filter_data)) {
-					continue;
-				}
-				animate_output(output);
-			}
-		}
-	}
-	if (root->unmapped_views->length > 0) {
-		for (int i = 0; i < root->unmapped_views->length; ++i) {
-			struct sway_view *view = root->unmapped_views->items[i];
-			struct sway_container *container = view->container;
-			if (!container) {
+		for (int i = 0; i < root->outputs->length; i++) {
+			struct sway_output *output = root->outputs->items[i];
+			if (!output->enabled || !output->wlr_output->enabled) {
 				continue;
 			}
-			struct sway_animated_variable *a = &container->animation.a;
-			const float old_alpha = container->pending.alpha;
-			if (a->x0 != a->x1) {
-				container->pending.alpha = a->xt;
-			}
-			container_update(container);
-			container->pending.alpha = old_alpha;
-			view_reconfigure(view);
+			animate_output(output);
 		}
 	}
+	animate_unmapped_views();
 	arrange_popups(root->layers.popup);
 }
 
 /**
- * Apply a transaction to the "current" state of the tree.
+ * Apply a transaction to the "current" state of the tree. Its animations
+ * join `group`.
  */
-static void transaction_apply(struct sway_transaction *transaction) {
+static void transaction_apply(struct sway_transaction *transaction,
+		struct sway_animation_group *group) {
 	sway_log(SWAY_DEBUG, "Applying transaction %p", transaction);
 	if (debug.txn_timings) {
 		struct timespec now;
@@ -1983,6 +1367,14 @@ static void transaction_apply(struct sway_transaction *transaction) {
 				"(%.1f frames if 60Hz)", transaction, ms, ms / (1000.0f / 60));
 	}
 
+	// Outputs that animate a workspace switch, each followed by "from" workspace
+	list_t *switches = create_list();
+
+	// Use the transaction's animation for the crossfade, so they match better
+	struct sway_animation_spec *crossfade =
+		transaction->disable_animations || !animation_get_config()->crossfade ?
+			NULL : animation_get_spec(transaction->animation);
+
 	// Apply the instruction state to the node's current state
 	for (int i = 0; i < transaction->instructions->length; ++i) {
 		struct sway_transaction_instruction *instruction =
@@ -1993,6 +1385,10 @@ static void transaction_apply(struct sway_transaction *transaction) {
 		case N_ROOT:
 			break;
 		case N_OUTPUT:
+			if (instruction->output_state.workspace_switch_animated) {
+				list_add(switches, node->sway_output);
+				list_add(switches, node->sway_output->current.active_workspace);
+			}
 			apply_output_state(node->sway_output, &instruction->output_state);
 			break;
 		case N_WORKSPACE:
@@ -2001,7 +1397,7 @@ static void transaction_apply(struct sway_transaction *transaction) {
 			break;
 		case N_CONTAINER:
 			apply_container_state(node->sway_container,
-					&instruction->container_state);
+					&instruction->container_state, crossfade);
 			break;
 		case N_LAYER_SURFACE:
 			apply_layer_surface_state(node->sway_layer_surface,
@@ -2015,95 +1411,66 @@ static void transaction_apply(struct sway_transaction *transaction) {
 
 		node->instruction = NULL;
 	}
+
+	for (int i = 0; i < switches->length; i += 2) {
+		struct sway_output *output = switches->items[i];
+		struct sway_workspace *from = switches->items[i + 1];
+		workspace_switch_animate(output, from, output->current.active_workspace,
+			transaction->disable_animations ? NULL :
+				animation_get_spec(ANIMATION_WORKSPACE_SWITCH), group);
+	}
+	list_free(switches);
 }
 
 static void animate_children(struct sway_workspace *workspace,
 		enum sway_container_layout layout, list_t *children,
-		struct wlr_scene_tree *content) {
+		struct wlr_scene_tree *content, double base_x, double base_y) {
 	if (children->length == 0) {
 		return;
 	}
 
+	struct sway_layout_transform transform;
+	layout_transform_workspace_get(workspace, true, &transform);
+	const double scale = transform.scale;
 	if (layout == L_VERT) {
 		for (int i = 0; i < children->length; ++i) {
 			struct sway_container *child = children->items[i];
-			const double off = child->pending.y;
-			struct sway_container *parent = child->pending.parent;
 			struct sway_animated_variable *y = &child->animation.y;
 			wlr_scene_node_set_enabled(&child->decoration.tree->node, true);
-			const double x = animated_variable_get_offset(y);
+			const double x = scale * animated_variable_get_offset(y);
+			const double global_y = layout_transform_y(&transform, y->value);
 			wlr_scene_node_reparent(&child->scene_tree->node, content);
-			wlr_scene_node_set_position(&child->scene_tree->node, x, y->xt - workspace->y);
-			child->current.y = off;
-			child->pending.y = off;
-			if (parent) {
-				child->current.x = parent->current.x;
-				child->pending.x = parent->pending.x;
-			}
-			animated_variable_reset(&child->animation.x, child->pending.x);
-			animate_container(child, child->animation.w.xt, child->animation.h.xt,
-				true, 0, workspace);
+			wlr_scene_node_set_position(&child->scene_tree->node, x,
+				global_y - base_y);
+			animated_variable_reset(&child->animation.x, child->current.x);
+			animate_container(child, child->animation.w.value, child->animation.h.value,
+				true, 0, workspace, base_x, global_y);
 		}
 	} else if (layout == L_HORIZ) {
 		for (int i = 0; i < children->length; ++i) {
 			struct sway_container *child = children->items[i];
-			const double off = child->pending.x;
-			struct sway_container *parent = child->pending.parent;
 			struct sway_animated_variable *x = &child->animation.x;
 			wlr_scene_node_set_enabled(&child->decoration.tree->node, true);
-			const double y = animated_variable_get_offset(x);
+			const double y = scale * animated_variable_get_offset(x);
+			const double global_x = layout_transform_x(&transform, x->value);
 			wlr_scene_node_reparent(&child->scene_tree->node, content);
-			wlr_scene_node_set_position(&child->scene_tree->node, x->xt - workspace->x, y);
-			// Update child for next iteration. Transactions don't re-arrange
-			// the layout (arrange.c:apply_xxx()), so we need to set it here,
-			// otherwise the next call will have the positions wrong and the
-			// offset won't be optimal.
-			child->current.x = off;
-			child->pending.x = off;
-			if (parent) {
-				child->current.y = parent->current.y;
-				child->pending.y = parent->pending.y;
-			}
-			animated_variable_reset(&child->animation.y, child->pending.y);
-			animate_container(child, child->animation.w.xt, child->animation.h.xt,
-				true, 0, workspace);
+			wlr_scene_node_set_position(&child->scene_tree->node,
+				global_x - base_x, y);
+			animated_variable_reset(&child->animation.y, child->current.y);
+			animate_container(child, child->animation.w.value, child->animation.h.value,
+				true, 0, workspace, global_x, base_y);
 		}
 	} else {
 		sway_assert(false, "unreachable");
 	}
 }
 
-static void animation_callback(void *data) {
-	animate_root(root);
-}
-
-static void animation_callback_end(void *data) {
-	cursor_rebase_all();
-}
-
-void config_default_animation_callbacks() {
-	struct sway_animation_callbacks callbacks;
-	callbacks.callback_begin = NULL;
-	callbacks.callback_begin_data = NULL;
-	callbacks.callback_step = animation_callback;
-	callbacks.callback_step_data = NULL;
-	callbacks.callback_end = animation_callback_end;
-	callbacks.callback_end_data = NULL;
-	animation_set_default_callbacks(&callbacks);
-}
-
 static void transaction_commit_pending(void);
 
-static bool transaction_has_server_request(struct sway_transaction *transaction) {
-	for (int i = 0; i < transaction->instructions->length; ++i) {
-		struct sway_transaction_instruction *instruction =
-			transaction->instructions->items[i];
-		if (instruction->server_request) {
-			return true;
-		}
-	}
-	return false;
-}
+static void sync_animation_variables(bool animate);
+static void animate_transaction(struct sway_transaction *transaction,
+	struct sway_animation_group *group);
+static void transaction_animations_done(void *data);
 
 static void transaction_progress(void) {
 	if (!server.queued_transaction) {
@@ -2112,29 +1479,26 @@ static void transaction_progress(void) {
 	if (server.queued_transaction->num_waiting > 0) {
 		return;
 	}
-	transaction_apply(server.queued_transaction);
-	// Remove switches replaced during the same transaction
-	workspace_switch_validate();
-	arrange_root(root);
-	struct sway_animation_config *animation_config = animation_get_config();
-	bool animation_enabled = animation_config->enabled;
-	if (server.queued_transaction->disable_animations) {
-		animation_config->enabled = false;
+	struct sway_transaction *transaction = server.queued_transaction;
+	// The group tells when every animation started by the transaction is over
+	struct sway_animation_group *group = animation_group_create(
+		server.animation_manager, transaction_animations_done, NULL);
+	// Variables that are not animating start from where their nodes are
+	sync_animation_variables(!transaction->disable_animations);
+	transaction_apply(transaction, group);
+	scene_arrange_root(root);
+	// Start the animations for the changes of the transaction, and render
+	// with the initial values. Future frames will be scheduled by the outputs
+	animate_transaction(transaction, group);
+	if (!animation_group_empty(group)) {
+		animation_group_commit(group);
 	}
-	animation_set_positions();
-	animation_begin();
+	animation_group_unref(group);
+	transaction_animate_outputs();
 	cursor_rebase_all();
-	if (!animation_animating()) {
-		transaction_destroy(server.queued_transaction);
-	}
 	server.queued_transaction = NULL;
-	animation_config->enabled = animation_enabled;
-	// If we are animating, pending transactions that only contain client-side
-	// changes must not be committed now, or the animation would stop. 
-	bool defer_pending_transaction = server.pending_transaction &&
-		animation_animating() &&
-		!transaction_has_server_request(server.pending_transaction);
-	if (!server.pending_transaction || defer_pending_transaction) {
+	transaction_destroy(transaction);
+	if (!server.pending_transaction) {
 		struct sway_seat *seat = input_manager_get_default_seat();
 		struct sway_node *node = seat_get_focus(seat);
 		if (node && node->type == N_CONTAINER) {
@@ -2158,6 +1522,10 @@ static void transaction_progress(void) {
 	transaction_commit_pending();
 }
 
+static double workspace_state_scale(double scale) {
+	return scale > 0.0 ? scale : 1.0;
+}
+
 static int handle_timeout(void *data) {
 	struct sway_transaction *transaction = data;
 	sway_log(SWAY_DEBUG, "Transaction %p timed out (%zi waiting)",
@@ -2167,8 +1535,13 @@ static int handle_timeout(void *data) {
 	return 0;
 }
 
+// Returns true if the view needs to be reconfigured, sending position and
+// size to the client. `wait` returns whether we need to wait for the new buffer.
+// The client will only return a new buffer when its size changes, so we only
+// wait in those instances.
 static bool should_configure(struct sway_node *node,
-		struct sway_transaction_instruction *instruction) {
+		struct sway_transaction_instruction *instruction, bool *wait) {
+	*wait = false;
 	if (!node_is_view(node)) {
 		return false;
 	}
@@ -2178,10 +1551,6 @@ static bool should_configure(struct sway_node *node,
 	if (!instruction->server_request) {
 		return false;
 	}
-	struct sway_workspace *workspace = node->sway_container->pending.workspace;
-	if (workspace && workspace->animation.s.x0 != workspace->animation.s.x1) {
-		return true;
-	}
 	struct sway_container_state *cstate = &node->sway_container->current;
 	struct sway_container_state *istate = &instruction->container_state;
 #if WLR_HAS_XWAYLAND
@@ -2189,7 +1558,7 @@ static bool should_configure(struct sway_node *node,
 	// when their position changes.
 	// For scroll, they all need to be reconfigured, not just the dirty ones,
 	// because focusing or moving may change their positions, so we do it in
-	// arrange_container(), which goes over every window. We only configure
+	// animate_view(), which goes over every window. We only configure
 	// here those that come in the transaction.
 	if (node->sway_container->view->type == SWAY_VIEW_XWAYLAND) {
 		int cx, cy, cw, ch;
@@ -2199,11 +1568,14 @@ static bool should_configure(struct sway_node *node,
 		map_to_configure(node->sway_container->view, istate->content_x, istate->content_y,
 			istate->content_width, istate->content_height, &ix, &iy, &iw, &ih);
 		if (cx != ix || cy != iy || cw != iw || ch != ih) {
-			// Update old_content so we don't re-configure in arrange_container()
+			// Update old_content so we don't re-configure in animate_view()
 			node->sway_container->old_content.x = istate->content_x;
 			node->sway_container->old_content.y = istate->content_y;
 			node->sway_container->old_content.width = istate->content_width;
 			node->sway_container->old_content.height = istate->content_height;
+			// A Xwayland view that only moves needs to know its new position,
+			// sent by configure, but it won't return a new buffer, so don't wait.
+			*wait = cw != iw || ch != ih;
 			return true;
 		}
 		return false;
@@ -2213,6 +1585,7 @@ static bool should_configure(struct sway_node *node,
 			cstate->content_height == istate->content_height) {
 		return false;
 	}
+	*wait = true;
 	return true;
 }
 
@@ -2244,25 +1617,22 @@ static void transaction_commit(struct sway_transaction *transaction) {
 		struct sway_transaction_instruction *instruction =
 			transaction->instructions->items[i];
 		struct sway_node *node = instruction->node;
-		bool hidden = node_is_view(node) && !node->destroying &&
-			!view_is_visible(node->sway_container->view);
-		if (should_configure(node, instruction)) {
+		bool wait;
+		if (should_configure(node, instruction, &wait)) {
+			bool hidden = !node->destroying &&
+				!view_is_visible(node->sway_container->view);
 			set_surface_preferred_buffer_scale(node->sway_container->view);
 			instruction->serial = view_configure(node->sway_container->view,
 					instruction->container_state.content_x,
 					instruction->container_state.content_y,
 					instruction->container_state.content_width,
 					instruction->container_state.content_height);
-			if (!hidden) {
+			if (wait && !hidden) {
 				instruction->waiting = true;
 				++transaction->num_waiting;
 			}
 
 			view_send_frame_done(node->sway_container->view);
-		}
-		if (!hidden && node_is_view(node) &&
-				!node->sway_container->view->saved_surface_tree) {
-			view_save_buffer(node->sway_container->view);
 		}
 		node->instruction = instruction;
 	}
@@ -2291,9 +1661,33 @@ static void transaction_commit(struct sway_transaction *transaction) {
 			transaction->num_waiting = 0;
 		}
 	}
-}
 
-static void save_animation_variables(struct sway_transaction *transaction);
+	// Save the buffers of the views, so they keep showing their content while
+	// the transaction waits for the clients. If it does not have to wait, it
+	// is applied right away and there is nothing to keep, except for the views
+	// that are closing: their last frame is used by the fade out animation.
+	// Every container of a workspace is in the transaction when it is
+	// arranged, so this avoids saving and removing the buffers of all of them
+	// when they only move.
+	const bool waiting = transaction->num_waiting > 0;
+	for (int i = 0; i < transaction->instructions->length; ++i) {
+		struct sway_transaction_instruction *instruction =
+			transaction->instructions->items[i];
+		struct sway_node *node = instruction->node;
+		if (!node_is_view(node)) {
+			continue;
+		}
+		struct sway_view *view = node->sway_container->view;
+		if (view->saved_surface_tree || view->container != node->sway_container) {
+			// It already has it, or the view was mapped again and belongs to
+			// a different container
+			continue;
+		}
+		if (node->destroying || (waiting && view_is_visible(view))) {
+			view_save_buffer(view);
+		}
+	}
+}
 
 static void transaction_commit_pending(void) {
 	if (server.queued_transaction) {
@@ -2302,9 +1696,6 @@ static void transaction_commit_pending(void) {
 	struct sway_transaction *transaction = server.pending_transaction;
 	server.pending_transaction = NULL;
 	server.queued_transaction = transaction;
-	animation_interrupt();
-	save_animation_variables(transaction);
-	animation_set_transaction(transaction);
 	transaction_commit(transaction);
 	transaction_progress();
 }
@@ -2367,61 +1758,139 @@ bool transaction_notify_view_ready_by_geometry(struct sway_view *view,
 	return false;
 }
 
-static void container_save_animation_variables(struct sway_container *child) {
+/**
+ * Animations
+ *
+ * When a transaction is applied, the animated variables of the nodes get the
+ * state of the nodes as their targets, and those that change start an
+ * animation. The transaction is not needed after that: the animation
+ * manager runs the animations, and the frames of the outputs show them.
+ */
+
+// A container that is closing is kept alive by its fade out animation
+static void container_exit_done(void *data) {
+	struct sway_container *con = data;
+	struct sway_container *parent = con->exiting_parent;
+	con->exiting_parent = NULL;
+	node_unref(&con->node);
+	if (parent) {
+		node_unref(&parent->node);
+	}
+}
+
+static void container_begin_exit(struct sway_container *con, bool animate) {
+	if (con->exiting) {
+		return;
+	}
+	con->exiting = true;
+	node_ref(&con->node);
+	// The scene tree of the container is in its parent's. Destroying the parent
+	// would move the container's scene tree out of the graph. A parent that is
+	// closing too keeps its own parent until it is freed (container_destroy())
+	con->exiting_parent = con->current.parent;
+	for (struct sway_container *c = con; c->exiting_parent; c = c->exiting_parent) {
+		struct sway_container *parent = c->exiting_parent;
+		node_ref(&parent->node);
+		if (!parent->node.destroying || parent->exiting_parent) {
+			break;
+		}
+		parent->exiting_parent = parent->current.parent;
+	}
+	struct sway_workspace *ws = con->current.workspace;
+	struct sway_animation_group *group = animation_group_create(
+		server.animation_manager, container_exit_done, con);
+	const struct sway_animation_options options = {
+		.spec = animate ? animation_get_spec(ANIMATION_FADE_OUT) : NULL,
+		.group = group,
+		.clock = ws ? output_animation_clock(ws->output) : NULL,
+	};
+	animated_variable_set(&con->animation.a, con->pending.alpha, &options);
+	// If there is nothing to animate, the group is done already
+	animation_group_commit(group);
+	animation_group_unref(group);
+}
+
+// Before applying a transaction: idle variables take the values of the
+// current state of their nodes, which are the origin of the animations.
+static void container_sync_animation_variables(struct sway_container *child,
+		bool animate) {
 	if (!child) {
 		return;
 	}
 	if (child->node.destroying) {
-		animated_variable_set(&child->animation.a, child->pending.alpha,
-			ANIMATION_FADE_OUT);
+		// It is still in the tree for the last time
+		container_begin_exit(child, animate);
 		return;
 	}
-	enum sway_animation_type type = animation_get_pending_type();
 	animated_variable_reset(&child->animation.x, child->current.x);
 	animated_variable_reset(&child->animation.y, child->current.y);
 	animated_variable_reset(&child->animation.w, child->current.width);
 	animated_variable_reset(&child->animation.h, child->current.height);
-	animated_variable_reset(&child->animation.a, child->current.alpha);
-	animated_variable_set(&child->animation.w, child->pending.width, type);
-	animated_variable_set(&child->animation.h, child->pending.height, type);
-	animated_variable_set(&child->animation.a, child->pending.alpha,
-		child->pending.alpha >= child->current.alpha ? ANIMATION_FADE_IN : ANIMATION_FADE_OUT);
-#if WLR_HAS_XWAYLAND
-	if (child->view && child->view->type == SWAY_VIEW_XWAYLAND) {
-		child->old_content.x = child->current.content_x;
-		child->old_content.y = child->current.content_y;
-		child->old_content.width = child->current.content_width;
-		child->old_content.height = child->current.content_height;
-	}
-#endif
+	animated_variable_reset(&child->animation.a, container_state_alpha(&child->current));
 }
 
-static void children_save_animation_variables(list_t *children) {
+static void children_sync_animation_variables(list_t *children, bool animate) {
 	if (!children) {
 		return;
 	}
 	for (int i = 0; i < children->length; ++i) {
 		struct sway_container *child = children->items[i];
-		container_save_animation_variables(child);
-		children_save_animation_variables(child->pending.children);
+		container_sync_animation_variables(child, animate);
+		children_sync_animation_variables(child->pending.children, animate);
 	}
 }
 
-static void workspace_save_animation_variables(struct sway_workspace *ws) {
-	enum sway_animation_type type = animation_get_pending_type();
-	animated_variable_reset(&ws->animation.s,
-		ws->current.scale > 0.0 ? ws->current.scale : 1.0);
-	animated_variable_set(&ws->animation.s,
-		ws->scale > 0.0 ? ws->scale : 1.0, type);
-	if (ws->tiling->length == 0 && ws->floating->length == 0) {
+static void sync_animation_variables(bool animate) {
+	if (root->fullscreen_global) {
 		return;
 	}
-	children_save_animation_variables(ws->tiling);
-	children_save_animation_variables(ws->floating);
+	for (int j = 0; j < root->unmapped_views->length; ++j) {
+		struct sway_view *view = root->unmapped_views->items[j];
+		container_sync_animation_variables(view->container, animate);
+	}
+	for (int j = 0; j < root->outputs->length; j++) {
+		struct sway_output *output = root->outputs->items[j];
+		for (int i = 0; i < output->workspaces->length; i++) {
+			struct sway_workspace *ws = output->workspaces->items[i];
+			animated_variable_reset(&ws->animation.s,
+				workspace_state_scale(ws->current.scale));
+			children_sync_animation_variables(ws->tiling, animate);
+			children_sync_animation_variables(ws->floating, animate);
+		}
+	}
 }
 
-static void layer_save_animation_variables(struct wlr_scene_tree *tree) {
-	enum sway_animation_type type = animation_get_pending_type();
+// After applying a transaction: the new state is the target of the variables
+static void container_animate_variables(struct sway_container *child,
+		const struct sway_animation_options *options, bool fade_enabled) {
+	if (!child || child->node.destroying) {
+		return;
+	}
+	animated_variable_set(&child->animation.w, child->current.width, options);
+	animated_variable_set(&child->animation.h, child->current.height, options);
+	const float alpha = container_state_alpha(&child->current);
+	// Opacity uses its own animation independent of the one assigned to the transaction.
+	struct sway_animation_options fade = *options;
+	fade.spec = fade_enabled ? animation_get_spec(
+		alpha >= child->animation.a.value ?
+			ANIMATION_FADE_IN : ANIMATION_FADE_OUT) : NULL;
+	animated_variable_set(&child->animation.a, alpha, &fade);
+}
+
+static void children_animate_variables(list_t *children,
+		const struct sway_animation_options *options, bool fade) {
+	if (!children) {
+		return;
+	}
+	for (int i = 0; i < children->length; ++i) {
+		struct sway_container *child = children->items[i];
+		container_animate_variables(child, options, fade);
+		children_animate_variables(child->pending.children, options, fade);
+	}
+}
+
+static void layer_animate_variables(struct wlr_scene_tree *tree,
+		const struct sway_animation_options *options) {
 	struct wlr_scene_node *node;
 	wl_list_for_each(node, &tree->children, link) {
 		struct sway_layer_surface *surface = scene_descriptor_try_get(node,
@@ -2437,50 +1906,73 @@ static void layer_save_animation_variables(struct wlr_scene_tree *tree) {
 
 		animated_variable_reset(&surface->animation.x, surface->pending.x);
 		animated_variable_reset(&surface->animation.y, surface->pending.y);
-		animated_variable_set(&surface->animation.w, surface->pending.width, type);
-		animated_variable_set(&surface->animation.h, surface->pending.height, type);
+		animated_variable_set(&surface->animation.w, surface->pending.width, options);
+		animated_variable_set(&surface->animation.h, surface->pending.height, options);
 
 		for (int i = 0; i < surface->layer_popups->length; ++i) {
 			struct sway_layer_popup *popup = surface->layer_popups->items[i];
 			animated_variable_reset(&popup->animation.x, popup->pending.x);
 			animated_variable_reset(&popup->animation.y, popup->pending.y);
-			animated_variable_set(&popup->animation.w, popup->pending.width, type);
-			animated_variable_set(&popup->animation.h, popup->pending.height, type);
+			animated_variable_set(&popup->animation.w, popup->pending.width, options);
+			animated_variable_set(&popup->animation.h, popup->pending.height, options);
 		}
 	}
 }
 
-static void layers_save_animation_variables(struct sway_output *output) {
-	layer_save_animation_variables(output->layers.shell_overlay);
-	layer_save_animation_variables(output->layers.shell_top);
-	layer_save_animation_variables(output->layers.shell_bottom);
-	layer_save_animation_variables(output->layers.shell_background);
+static void output_animate_variables(struct sway_output *output,
+		const struct sway_animation_options *options, bool fade) {
+	layer_animate_variables(output->layers.shell_overlay, options);
+	layer_animate_variables(output->layers.shell_top, options);
+	layer_animate_variables(output->layers.shell_bottom, options);
+	layer_animate_variables(output->layers.shell_background, options);
+
+	for (int i = 0; i < output->workspaces->length; i++) {
+		struct sway_workspace *ws = output->workspaces->items[i];
+		animated_variable_set(&ws->animation.s,
+			workspace_state_scale(ws->scale), options);
+		// Update workspace pan
+		animated_variable_set(&ws->animation.pan_x, ws->pan.x, options);
+		animated_variable_set(&ws->animation.pan_y, ws->pan.y, options);
+		children_animate_variables(ws->tiling, options, fade);
+		children_animate_variables(ws->floating, options, fade);
+	}
 }
 
-static void save_animation_variables(struct sway_transaction *transaction) {
+// The animations of a transaction ended
+static void transaction_animations_done(void *data) {
+	cursor_rebase_all();
+}
+
+static void animate_transaction(struct sway_transaction *transaction,
+		struct sway_animation_group *group) {
+	struct sway_animation_options options = {
+		.spec = transaction->disable_animations ?
+			NULL : animation_get_spec(transaction->animation),
+		.group = group,
+	};
+
 	struct sway_container *fs = root->fullscreen_global;
-	struct sway_animation_config *anim_config = animation_get_config();
-	const bool enabled = anim_config->enabled;
-	if (transaction->disable_animations) {
-		anim_config->enabled = false;
-	}
-
-	if (!fs) {
-		for (int j = 0; j < root->unmapped_views->length; ++j) {
-			struct sway_view *view = root->unmapped_views->items[j];
-			container_save_animation_variables(view->container);
-		}
-		for (int j = 0; j < root->outputs->length; j++) {
-			struct sway_output *output = root->outputs->items[j];
-			layers_save_animation_variables(output);
-
-			for (int i = 0; i < output->workspaces->length; i++) {
-				struct sway_workspace *child = output->workspaces->items[i];
-				workspace_save_animation_variables(child);
+	if (fs) {
+		set_container_positions(fs, fs->animation.w.target,
+			fs->animation.h.target, &options);
+	} else {
+		for (int i = 0; i < root->outputs->length; ++i) {
+			struct sway_output *output = root->outputs->items[i];
+			options.clock = output_animation_clock(output);
+			output_animate_variables(output, &options,
+				!transaction->disable_animations);
+			if (!output->enabled) {
+				continue;
+			}
+			for (int j = 0; j < output->workspaces->length; ++j) {
+				struct sway_workspace *ws = output->workspaces->items[j];
+				if (ws->node.destroying) {
+					continue;
+				}
+				set_workspace_positions(ws, &options);
 			}
 		}
 	}
-	anim_config->enabled = enabled;
 }
 
 static void overview_recompute_scales() {
@@ -2489,8 +1981,7 @@ static void overview_recompute_scales() {
 	if (!fs) {
 		for (int j = 0; j < root->outputs->length; j++) {
 			struct sway_output *output = root->outputs->items[j];
-			if (!output->enabled || !output->wlr_output->enabled ||
-				!root->filters->output_filter(output, root->filters->output_filter_data)) {
+			if (!output->enabled || !output->wlr_output->enabled) {
 				continue;
 			}
 			for (int i = 0; i < output->workspaces->length; i++) {
@@ -2498,25 +1989,69 @@ static void overview_recompute_scales() {
 				if (!child || child->node.destroying) {
 					continue;
 				}
-				bool activated = root->filters->workspace_filter(child, root->filters->workspace_filter_data);
-				if (!activated) {
+				if (!filter_workspace_enabled(child)) {
 					continue;
 				}
 				enum sway_layout_overview mode = layout_overview_mode(child);
 				if (mode != OVERVIEW_DISABLED) {
 					layout_overview_recompute_scale(child);
+					arrange_workspace(child);
+					layout_overview_recompute_camera(child);
 				}
 			}
 		}
 	}
 }
 
-static void _transaction_commit_dirty(bool server_request, bool delayed,
-		bool disable_animations) {
+/**
+ * Continuous animations
+ *
+ * While something moves a container following the input (dragging a window),
+ * its position is not animated, it is set by the caller. The animated
+ * variables track it, and when the caller untracks them, the animation that
+ * settles the values starts with the container's velocity.
+ *
+ * The container owns the tracking: untracking it stops every variable that
+ * was tracked for it.
+ */
+static struct sway_animation_clock *workspace_animation_clock(
+		struct sway_workspace *ws) {
+	return ws ? output_animation_clock(ws->output) : NULL;
+}
+
+void transaction_track_container(struct sway_container *con) {
+	struct sway_animation_clock *clock =
+		workspace_animation_clock(con->pending.workspace);
+	animated_variable_track(&con->animation.x, con->pending.x, clock, con);
+	animated_variable_track(&con->animation.y, con->pending.y, clock, con);
+}
+
+void transaction_untrack_container(struct sway_container *con) {
+	animation_manager_untrack(server.animation_manager, con);
+}
+
+// The type of animation for the next commit
+static enum sway_animation_type next_animation = ANIMATION_DEFAULT;
+
+void transaction_set_animation(enum sway_animation_type type) {
+	next_animation = type;
+}
+
+// While it is not zero, no commit is animated
+static int animations_disabled = 0;
+
+void transaction_disable_animations(bool disable) {
+	animations_disabled += disable ? 1 : -1;
+}
+
+static void _transaction_commit_dirty(bool server_request) {
+	const enum sway_animation_type animation = next_animation;
+	next_animation = ANIMATION_DEFAULT;
 	if (!server.dirty_nodes->length) {
 		return;
 	}
 
+	filter_apply();
 	overview_recompute_scales();
 
 	if (!server.pending_transaction) {
@@ -2525,7 +2060,12 @@ static void _transaction_commit_dirty(bool server_request, bool delayed,
 			return;
 		}
 	}
-	server.pending_transaction->disable_animations = disable_animations;
+	struct sway_transaction *transaction = server.pending_transaction;
+	if (animation != ANIMATION_DEFAULT) {
+		// Override the animation type unless it is not specified
+		transaction->animation = animation;
+	}
+	transaction->disable_animations |= animations_disabled > 0;
 
 	for (int i = 0; i < server.dirty_nodes->length; ++i) {
 		struct sway_node *node = server.dirty_nodes->items[i];
@@ -2534,32 +2074,27 @@ static void _transaction_commit_dirty(bool server_request, bool delayed,
 	}
 	server.dirty_nodes->length = 0;
 
-	if (delayed && animation_animating()) {
-		return;
-	}
-
 	transaction_commit_pending();
 }
 
 void transaction_commit_dirty(void) {
-	_transaction_commit_dirty(true, false, false);
+	_transaction_commit_dirty(true);
 }
 
 void transaction_commit_dirty_client(void) {
-	_transaction_commit_dirty(false, true, false);
+	_transaction_commit_dirty(false);
 }
 
-void transaction_commit_dirty_delayed(void) {
-	_transaction_commit_dirty(true, true, false);
+static struct wl_event_source *scheduled_commit = NULL;
+
+static void handle_scheduled_commit(void *data) {
+	scheduled_commit = NULL;
+	transaction_commit_dirty();
 }
 
-void transaction_commit_delayed(void) {
-	if (!server.pending_transaction) {
-		return;
+void transaction_schedule_commit(void) {
+	if (!scheduled_commit) {
+		scheduled_commit = wl_event_loop_add_idle(server.wl_event_loop,
+			handle_scheduled_commit, NULL);
 	}
-	transaction_commit_pending();
-}
-
-void transaction_commit_dirty_disable_animations() {
-	_transaction_commit_dirty(true, false, true);
 }
