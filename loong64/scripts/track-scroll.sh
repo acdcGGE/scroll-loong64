@@ -61,7 +61,7 @@ cmd_check(){
   count=$(git -C "$SCROLL_DIR" rev-list --count "HEAD..$SCROLL_REMOTE/$SCROLL_BRANCH" 2>/dev/null || echo "?")
   echo "  scroll: cur=$cur  upstream=$up  new_commits=$count"
   if [ "$count" != "?" ] && [ "$count" -gt 0 ] 2>/dev/null; then
-    warn "有 $count 个新提交（建议版本 0.0~scroll.$up-$BUILD_REV）"
+    warn "有 $count 个新提交（建议版本 <upver>+$up-$BUILD_REV）"
     git -C "$SCROLL_DIR" log --oneline -8 "HEAD..$SCROLL_REMOTE/$SCROLL_BRANCH" | sed 's/^/      /'
   elif [ "$count" = "?" ]; then
     warn "无法比较（远端或分支不存在？检查 SCROLL_REMOTE / SCROLL_BRANCH）"
@@ -95,6 +95,10 @@ cmd_rebuild(){
 
   local sc_hash
   sc_hash=$(git -C "$SCROLL_DIR" rev-parse --short=8 HEAD)
+  local sc_ver
+  sc_ver=$(meson introspect "$builddir" --projectinfo 2>/dev/null \
+    | sed -n 's/^{"version": "\([^"]*\)".*/\1/p')
+  [ -n "$sc_ver" ] || sc_ver=0.0
 
   # ===== 暂存树 =====
   info "meson install 暂存到 $DEB_OUT/scroll-root"
@@ -138,7 +142,7 @@ EOF
   mkdir -p "$DEB_OUT/scroll-root/DEBIAN"
   cat > "$DEB_OUT/scroll-root/DEBIAN/control" <<EOF
 Package: scroll
-Version: 0.0~scroll.$sc_hash-$rev
+Version: ${sc_ver}+${sc_hash}-${rev}
 Section: x11
 Priority: optional
 Architecture: loong64
@@ -165,7 +169,7 @@ EOF
   chmod 755 "$DEB_OUT/scroll-root/DEBIAN/postinst" "$DEB_OUT/scroll-root/DEBIAN/postrm"
 
   # ===== 封包 =====
-  local sc_deb="$DEB_OUT/scroll_0.0~scroll.${sc_hash}-${rev}_loong64.deb"
+  local sc_deb="$DEB_OUT/scroll_${sc_ver}+${sc_hash}-${rev}_loong64.deb"
   dpkg-deb --build --root-owner-group "$DEB_OUT/scroll-root" "$sc_deb"
   ok "打包完成: $sc_deb ($(du -h "$sc_deb" | cut -f1))"
 
@@ -198,7 +202,7 @@ usage(){
   rebuild  重编并重新打包 scroll deb
   sync     update + rebuild 一步到位
 
-版本号策略: 0.0~scroll.<8位上游hash>-<本地修订>
+版本号策略: <上游版本>+<8位上游hash>-<本地修订>
   - 上游 hash 变化 → 本地修订从 1 重新计数
   - 同一 hash 多次本地修订 → 递增 2/3/…（BUILD_REV=2）
 

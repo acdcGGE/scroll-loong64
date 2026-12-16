@@ -2,7 +2,7 @@
 
 > 目标平台：Deepin 25（loong64 / LoongArch）
 > 工具链：**系统 gcc 即可**（scroll 是纯 C 合成器，wlroots vendored，不需要 gcc-14）
-> 产物：独立 deb `scroll_0.0~scroll.<hash>-1_loong64.deb`
+> 产物：独立 deb `scroll_<上游版本>+<hash>-1_loong64.deb`（例如 `scroll_1.13-dev+b1d65878-1_loong64.deb`）
 > 本仓库：https://github.com/acdcGGE/scroll-loong64 （工程文件在 `loong64` 分支的 `loong64/` 目录）
 > 配套文档：桌面 shell 的编译 / 私有运行时 / 注销修复 / `noctalia msg` 动作清单，见
 > [noctalia-loong64 工程文档](https://github.com/acdcGGE/noctalia-loong64/blob/loong64/loong64/docs/noctalia-build.md)
@@ -130,7 +130,7 @@ SC_HASH=$(git -C "$BUILD_ROOT/scroll" rev-parse --short=8 HEAD)
 mkdir -p "$DEB_OUT/scroll-root/DEBIAN"
 cat > "$DEB_OUT/scroll-root/DEBIAN/control" <<EOF
 Package: scroll
-Version: 0.0~scroll.$SC_HASH-1
+Version: <上游版本>+$SC_HASH-1
 Section: x11
 Priority: optional
 Architecture: loong64
@@ -157,12 +157,12 @@ case "$1" in configure|abort-upgrade) ldconfig ;; esac   # postinst
 
 ```bash
 dpkg-deb --build --root-owner-group \
-  "$DEB_OUT/scroll-root" "$DEB_OUT/scroll_0.0~scroll.${SC_HASH}-1_loong64.deb"
+  "$DEB_OUT/scroll-root" "$DEB_OUT/scroll_${SC_VER}+${SC_HASH}-1_loong64.deb"
 dpkg --force-conflicts -i --dry-run "$DEB_OUT"/scroll_*.deb       # 校验依赖可满足
 ldd "$DEB_OUT/scroll-root/usr/local/bin/scroll" | grep 'not found' || echo "OK: 无缺失"
 ```
 
-版本号策略 `0.0~scroll.<8位上游hash>-<本地修订>`：上游 hash 变化时修订号从 1 重新计；同一 hash 的本地修订（如改打包逻辑）递增 2/3/…（用 `BUILD_REV` 环境变量覆盖）。
+版本号策略 `<上游版本>+<8位上游hash>-<本地修订>`（上游版本取自 `meson introspect --projectinfo`）：上游 hash 变化时修订号从 1 重新计；同一 hash 的本地修订（如改打包逻辑）递增 2/3/…（用 `BUILD_REV` 环境变量覆盖）。
 
 ---
 

@@ -23,7 +23,7 @@
 
 **scroll 不需要 gcc-14**：纯 C 项目，系统 gcc-12.3 足够，deb 只依赖系统库、不捆绑任何私有运行时（约 7.5 MB）。gcc-14.4.0 只是 noctalia 才需要。
 
-产物：`scroll_0.0~scroll.<8位上游hash>-<本地修订>_loong64.deb`。
+产物：`scroll_<上游版本>+<8位上游hash>-<本地修订>_loong64.deb`（例如 `scroll_1.13-dev+b1d65878-1_loong64.deb`）。
 
 ---
 
